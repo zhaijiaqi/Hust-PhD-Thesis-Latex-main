@@ -1,10 +1,33 @@
-\begin{tikzpicture}[font=\small,box/.style={draw,rounded corners=2pt,align=center,inner sep=7pt},>=Stealth]
-\node[box,text width=13cm] (a) {共同问题：固定计算精度与范围难以适应计算需求差异\\研究对象：以 SpMV 为核心的 Top-K 检索与 CG 迭代流程};
-\node[box,text width=13cm,below=7mm of a] (b) {第2 章：从已有实验分析阶段精度、区域贡献与状态敏感性\\区分候选保持、检索召回与数值收敛三种质量约束};
-\node[box,text width=3.65cm,below=9mm of b,xshift=-4.65cm] (c) {第3 章：计算精度冗余\\低比特筛选与 FP32 重算\\Ultra-CSR / Random-CSR\\FPGA 异构核心\\AccelES};
-\node[box,text width=3.65cm,right=4mm of c] (d) {第4 章：计算范围冗余\\方向敏感聚类与簇探测\\ACPE / 分布式排序\\多核热点负载均衡\\ParetoES};
-\node[box,text width=3.65cm,right=4mm of d] (e) {第5 章：动态精度需求\\状态反馈与精度决策\\Tile-CSC / 统一内核\\低开销 GPU 运行时\\EvoCG};
-\node[box,text width=13cm,below=11mm of d] (f) {第6 章：质量约束、决策开销与执行效率共同决定端到端收益\\归纳协同设计原则、适用条件与研究局限};
-\draw[->] (a)--(b);\draw[->] (b.south)-|(c.north);\draw[->] (b)--(d);\draw[->] (b.south)-|(e.north);
-\draw[->] (c.south)|-(f.north);\draw[->] (d)--(f);\draw[->] (e.south)|-(f.north);
+% 三个并列研究维度；单独以 XeLaTeX/TikZ 编译为 roadmap.pdf。
+\begin{tikzpicture}[
+  font=\small,>=Stealth,
+  box/.style={draw=black!65,rounded corners=2pt,align=center,inner sep=6pt},
+  wide/.style={box,text width=13.4cm},
+  branch/.style={box,text width=4.0cm,minimum height=1.15cm},
+  flow/.style={->,draw=black!65,semithick}]
+\node[wide,fill=black!4] (goal) {共同目标：在任务质量要求下，减少稀疏计算的运算与数据访问\\研究思路：感知计算需求差异，协同设计近似策略与执行机制};
+\node[wide,below=5mm of goal] (base) {第2章：近似计算特征与性能瓶颈分析\\阶段功能差异\qquad 数据区域贡献差异\qquad 迭代状态变化};
+\node[branch,fill=blue!7,below=9mm of base,xshift=-4.65cm] (stage) {阶段间精度分配\\依据：不同阶段的功能需求};
+\node[branch,fill=green!7,right=2.5mm of stage] (space) {空间上计算选择\\依据：不同区域的数据相关性};
+\node[branch,fill=orange!9,right=2.5mm of space] (time) {时间上精度调控\\依据：随迭代演化的数值状态};
+\node[branch,below=5mm of stage] (p1) {核心问题\\全量高精度计算冗余};
+\node[branch,below=5mm of space] (p2) {核心问题\\全量候选扫描冗余};
+\node[branch,below=5mm of time] (p3) {核心问题\\静态精度配置失配};
+\node[branch,minimum height=1.5cm,below=5mm of p1] (m1) {近似策略\\低比特候选筛选\\高精度候选重算};
+\node[branch,minimum height=1.5cm,below=5mm of p2] (m2) {近似策略\\方向敏感聚类\\选择性候选簇探测};
+\node[branch,minimum height=1.5cm,below=5mm of p3] (m3) {近似策略\\局部状态感知\\动态混合精度决策};
+\node[branch,minimum height=1.8cm,below=5mm of m1] (e1) {协同执行\\双数据格式与异构核心\\FPGA 两阶段数据流\\第3章};
+\node[branch,minimum height=1.8cm,below=5mm of m2] (e2) {协同执行\\簇探测与分布式排序\\FPGA 多核热点均衡\\第4章};
+\node[branch,minimum height=1.8cm,below=5mm of m3] (e3) {协同执行\\多精度布局与统一内核\\GPU 低开销运行时\\第5章};
+\node[wide,fill=black!4,below=9mm of e2] (end) {第6章：总结与展望\\归纳质量要求、近似决策与执行机制之间的关系及适用条件};
+\draw[flow] (goal)--(base);
+\draw[flow] (base.south)--++(0,-4mm)-|(stage.north);
+\draw[flow] (base.south)--(space.north);
+\draw[flow] (base.south)--++(0,-4mm)-|(time.north);
+\foreach \a/\b/\c/\d in {stage/p1/m1/e1,space/p2/m2/e2,time/p3/m3/e3}{
+  \draw[flow] (\a)--(\b);\draw[flow] (\b)--(\c);\draw[flow] (\c)--(\d);
+}
+\draw[flow] (e1.south)--++(0,-4mm)-|(end.north);
+\draw[flow] (e2.south)--(end.north);
+\draw[flow] (e3.south)--++(0,-4mm)-|(end.north);
 \end{tikzpicture}
