@@ -1,0 +1,48 @@
+% Compile with XeLaTeX. The input is one packet from the round-robin arbiter.
+\documentclass[tikz,border=3pt]{standalone}
+\usepackage{xeCJK}
+\setCJKmainfont{Songti SC}
+\usepackage{amsmath}
+\usetikzlibrary{arrows.meta,calc}
+\definecolor{ink}{HTML}{233B53}
+\definecolor{blue}{HTML}{23618A}
+\definecolor{teal}{HTML}{126C68}
+\definecolor{ochre}{HTML}{975415}
+\begin{document}
+\begin{tikzpicture}[font=\fontsize{9}{11}\selectfont,text=ink,
+ box/.style={draw=blue!75!black,fill=white,rounded corners=2pt,align=center,minimum height=.82cm,inner sep=3pt},
+ data/.style={-{Latex[length=1.8mm]},line width=.65pt,draw=blue},
+ ctrl/.style={-{Latex[length=1.8mm]},line width=.65pt,draw=ochre,dashed},
+ state/.style={-{Latex[length=1.8mm]},line width=.65pt,draw=teal},
+ key/.style={font=\fontsize{8}{9}\selectfont,fill=white,inner sep=1.3pt}]
+\foreach \hi/\lo/\lab in {7.28/5.68/解码器,5.43/3.65/逐元素乘法器,3.40/.32/聚合器}{
+  \filldraw[fill=blue!3,draw=ink!35,rounded corners=3pt] (0,\lo) rectangle (14.2,\hi);
+  \fill[blue!10] (.04,\lo+.04) rectangle (2.32,\hi-.04);
+  \node[font=\bfseries] at (1.18,{(\hi+\lo)/2}) {\lab};
+}
+\node[box,minimum width=2.62cm] (in) at (4.03,6.48) {仲裁器输出\\重组数据包};
+\node[box,minimum width=3.08cm] (dec) at (7.59,6.48) {解析偏移和行切换标志\\屏蔽相邻向量的元素};
+\node[box,draw=ochre,minimum width=3.18cm] (tag) at (11.85,6.48) {提取通道号与结束标志\\$\mathrm{channel},\,\mathrm{end}$};
+\draw[data] (in)--(dec);
+\draw[ctrl] (dec)--(tag);
+\node[box,minimum width=2.62cm] (uram) at (4.03,4.49) {5 份查询向量 $q$\\10 个读端口};
+\node[box,minimum width=3.08cm] (mul) at (7.59,4.49) {10 路 FP32 乘法\\$A_{ij}\times q_j$};
+\draw[data] (dec.south) -- (mul.north) node[key,midway] {有效数值 $A_{ij}$};
+\draw[data] (6.37,6.07) -- (6.37,5.57) -| (uram.north);
+\node[key] at (5.14,5.57) {列索引 $j$};
+\draw[data] (uram)--(mul) node[key,midway,above=1pt] {$q_j$};
+\node[box,minimum width=3.08cm] (add) at (7.59,2.57) {包内有效乘积求和};
+\node[box,draw=teal,minimum width=2.62cm] (reg) at (4.03,1.83) {按通道保存部分和\\$s_0,\ s_1,\ \ldots,\ s_{31}$};
+\node[box,draw=teal,minimum width=3.08cm] (acc) at (7.59,1.05) {跨包累加};
+\node[box,draw=ochre,minimum width=3.18cm] (ctl) at (11.85,2.57) {按通道选择部分和\\判断向量是否结束};
+\node[box,draw=teal,fill=teal!6,minimum width=3.18cm] (out) at (11.85,1.05) {候选索引与 FP32 得分\\$(i,y_i)$};
+\draw[data] (mul)--(add) node[key,midway] {有效乘积};
+\draw[data] (add)--(acc);
+\draw[ctrl] (tag.south)--(ctl.north) node[key,midway] {控制标记};
+\draw[ctrl] (ctl.south) -- (11.85,1.83) -| (8.65,1.46);
+\draw[state] (reg.south) |- (acc.west);
+\draw[state] (6.54,1.46) -- (6.54,1.83) -- (reg.east);
+\node[key,text=teal,font=\scriptsize] at (6.02,2.07) {$\mathrm{end}=0$};
+\draw[state] (acc)--(out) node[key,midway,below=2pt,text=teal,font=\scriptsize] {$\mathrm{end}=1$};
+\end{tikzpicture}
+\end{document}

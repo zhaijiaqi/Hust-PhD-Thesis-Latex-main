@@ -1,0 +1,70 @@
+% Compile with XeLaTeX to workflow-overview.pdf.
+\documentclass[tikz,border=4pt]{standalone}
+\usepackage{xeCJK}
+\setCJKmainfont{Songti SC}
+\usepackage{amsmath}
+\usetikzlibrary{arrows.meta,calc,fit}
+\begin{document}
+\begin{tikzpicture}[
+  font=\fontsize{9}{11}\selectfont,
+  >=Latex,
+  nodebox/.style={draw=black!58,rounded corners=2pt,align=center,
+    minimum width=2.05cm,minimum height=.81cm,inner sep=3pt},
+  lowbox/.style={nodebox,fill=blue!9,draw=blue!55!black},
+  fpbox/.style={nodebox,fill=orange!10,draw=orange!68!black},
+  neutral/.style={nodebox,fill=black!3},
+  arrow/.style={-{Latex[length=2mm]},semithick,draw=black!67},
+  lowarrow/.style={arrow,draw=blue!65!black},
+  fparrow/.style={arrow,draw=orange!72!black}]
+
+% The two horizontal bands follow the system-overview reading order.
+\fill[blue!3,rounded corners=4pt] (0,5.25) rectangle (14.05,9.55);
+\fill[orange!3,rounded corners=4pt] (0,0) rectangle (14.05,5.05);
+\draw[black!45,rounded corners=4pt] (0,5.25) rectangle (14.05,9.55);
+\draw[black!45,rounded corners=4pt] (0,0) rectangle (14.05,5.05);
+\node[anchor=west,font=\bfseries] at (.28,9.22) {离线预处理（多次查询复用）};
+\node[anchor=west,font=\bfseries] at (.28,4.72) {在线查询（每条查询执行）};
+
+\node[neutral] (matrix) at (1.35,7.35) {原始稀疏矩阵\\$A$};
+\node[neutral] (partition) at (4.02,7.35) {随机行重排\\划分为 32 个分区};
+\node[lowbox] (prune) at (6.92,8.25) {ReSparse 剪枝\\INT6 量化};
+\node[fpbox] (original) at (6.92,6.43) {保留原始 FP32\\非零元素};
+\node[lowbox] (ultra) at (10.39,8.25) {INT6 粗筛矩阵\\Ultra-CSR};
+\node[fpbox] (random) at (10.39,6.43) {FP32 原始矩阵\\Random-CSR};
+\node[draw=black!45,dashed,rounded corners=3pt,
+  fit=(ultra)(random),inner xsep=10pt,inner ysep=9pt,
+  label={[font=\fontsize{8}{10}\selectfont]above:32 个 HBM 伪通道}] {};
+\draw[arrow] (matrix)--(partition);
+\draw[lowarrow] (partition.east) -- ++(.43,0) |- (prune.west);
+\draw[fparrow] (partition.east) -- ++(.43,0) |- (original.west);
+\draw[lowarrow] (prune)--(ultra);
+\draw[fparrow] (original)--(random);
+
+\node[neutral] (query) at (1.35,3.48) {查询向量\\$q$};
+\node[lowbox] (quant) at (3.70,3.48) {INT6 量化\\$Q_q$};
+\node[lowbox] (qcore) at (6.10,3.48) {32 个 Q-core\\并行粗筛};
+\node[lowbox] (candidate) at (8.58,3.48) {各分区 Top-16\\候选行号};
+\node[fpbox] (reader) at (11.22,3.48) {32 路 Reader\\按候选行读取};
+\node[fpbox] (fcore) at (8.58,1.35) {共享 F-core\\FP32 精排};
+\node[neutral] (result) at (11.22,1.35) {最终 Top-$K$\\实体标识与得分};
+\draw[lowarrow] (query)--(quant);
+\draw[lowarrow] (quant)--(qcore);
+\draw[lowarrow] (qcore)--(candidate);
+\draw[arrow] (candidate)--(reader);
+\draw[fparrow] (reader.south) -- ++(0,-.57) -| (fcore.north);
+\draw[arrow] (fcore)--(result);
+
+% The two matrix representations feed the online access paths.
+\draw[lowarrow,densely dashed] (ultra.west) -- (8.75,8.25) -- (8.75,5.43) -- (6.10,5.43) -- (qcore.north);
+\draw[fparrow,densely dashed] (random.south) -- (10.39,5.14) -- (11.22,5.14) -- (reader.north);
+\node[font=\fontsize{8}{10}\selectfont,text=blue!65!black,fill=blue!3,
+  inner sep=1pt] at (7.32,5.43) {顺序读取};
+\node[font=\fontsize{8}{10}\selectfont,text=orange!72!black,fill=orange!3,
+  inner sep=1pt] at (12.16,5.14) {随机读取};
+
+% The original query bypasses quantization for exact candidate scores.
+\draw[fparrow] (query.south) -- (1.35,1.35) -- (fcore.west);
+\node[font=\fontsize{8}{10}\selectfont,text=orange!72!black,
+  fill=orange!3,inner sep=1pt] at (4.12,1.35) {原始 FP32 查询 $q$};
+\end{tikzpicture}
+\end{document}

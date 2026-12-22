@@ -1,213 +1,850 @@
 % !TeX root = ../../main.tex
 \chapter{面向计算精度冗余的低比特分层计算与协同加速方法}\label{chap:acceles}
-\section{研究动机}
-\subsection{全量高精度稀疏计算的性能开销}
-Top-K 稀疏相似度计算需要从大量候选中返回少量最相关条目。常规实现先完成全量 SpMV，再对得分排序或选择。该流程对所有行读取高精度数值，虽然只有少数行最终进入输出，仍付出了完整数据传输与计算成本。将 SpMV 与 Top-K 维护融合能够减少中间结果写回，但若数值表示和候选访问范围不变，仍不能消除全量高精度扫描的主要开销。
+% 本章图件允许在邻近页面浮动，以减少强制图文同页造成的整页留白。
+\newcommand{\accfig}[5][0.88]{%
+\begin{figure}[!htb]\centering
+\IfFileExists{figures/#2.tex}{\includegraphics{#2}}{%
+\includegraphics[width=#1\linewidth,height=.57\textheight,keepaspectratio]{#2}}%
+\caption{#3}\label{#4}
+\end{figure}\par #5\par}
+\makeatletter
+\newsavebox{\acc@algobox}
+\newcommand{\accalgowidth}[1]{%
+  \hsize=#1\relax \linewidth=#1\relax
+  \def\endalgorithm{%
+    \@endfloatbox
+    \setbox\acc@algobox=\float@makebox{#1}%
+    \wd\acc@algobox=#1\relax
+    \global\setbox\@currbox=\hbox to\textwidth{\hfil\box\acc@algobox\hfil}%
+    \let\@endfloatbox\relax\end@float}}
+\makeatother
+稀疏向量检索是稀疏计算在信息检索与推荐系统中的典型应用。将文档或物品表示为稀疏向量，并按行组织为矩阵后，找出与查询向量内积最大的 $K$ 个对象的过程可以被形式化规约为 Top-K SpMV 算子。虽然计算时跳过了零元素，检索仍需遍历各向量的非零元素及其索引，片外数据传输开销随数据库规模增长。传统 SpMV 与 Top-K 排序方法通常对所有向量采用 FP32 高精度计算。尽管已有研究使用低精度表示、压缩数据格式和片上候选维护降低开销，这些方法仍未显式区分检索过程中不同环节的精度需求。本文从精度需求出发，将检索过程概括为粗筛与精排两个环节：粗筛重在保留与查询相似的少量候选向量，精排则基于原始数据重新计算候选得分，以确定最终返回结果。据此，本章在粗筛阶段降低数值位宽并剪除部分非零元素，仅对保留的候选向量进行高精度重算，同时设计适配两阶段访问方式的数据格式与硬件架构，以减少片外访存和检索时延。
 
-在 HBM FPGA 上，数据流执行能降低通用调度开销，而总线有效载荷仍构成约束。高精度数值和坐标占据较大位宽，限制每周期可送入计算核心的非零元素数量；当乘法单元尚有可用资源时，单纯增加计算资源难以改善带宽受限的流水线。因而，需要先降低传输和计算的实际工作量，再匹配对应硬件结构。
+本章其余内容安排如下：\ref{sec:acc-motivation}节从推荐与检索增强生成场景出发，分析现有稀疏相似度计算的访存开销，并说明分阶段配置精度的依据；\ref{sec:acc-overview}节给出稀疏矩阵离线预处理、低比特粗筛和 FP32 精排的完整流程；其中，\ref{sec:acc-method}—\ref{sec:acc-hardware}节分别从算法、数据组织与硬件架构三个层面展开：\ref{sec:acc-method}节在算法层面介绍 INT6 量化、ReSparse 非零元素剪枝及分区多核近似策略；\ref{sec:acc-format}节在数据组织层面说明支持流式连续访问的 Ultra-CSR 与支持按向量粒度随机访问的 Random-CSR 稀疏矩阵存储格式；\ref{sec:acc-hardware}节在硬件架构层面阐述并行低精度粗筛核心与共享 FP32 精排核心的异构协同执行机制；\ref{sec:acc-evaluation}节从候选保持率、查询性能、访存量和硬件资源等方面评价所提方法的效果；最后总结本章工作。
 
-\subsection{低比特近似计算的优化机会}
-第\ref{chap:intro}章表明，低比特得分虽然不能无条件复现精确排名，却可用于识别较大的候选集合。基于这一观察，本章区分两个阶段的任务：第一阶段只要求真实 Top-K 尽可能落入候选集合，第二阶段才计算保留候选的高精度得分。将高精度计算从全量行转移到少量候选行，有望在保持较高候选覆盖的同时降低访存开销。
+\section{研究动机}\label{sec:acc-motivation}
 
-这一分层思想需要解决两个问题。其一，如何选择位宽与剪枝比例，使粗筛的候选遗漏保持在可接受范围内；其二，如何组织低精度连续扫描和高精度随机访问，使第二阶段的少量访问不因寻址和资源重复而失去优势。AccelES 围绕这两点联合设计算法、数据格式和 FPGA 执行架构\cite{jqzhai2025AccelES}。
-
-\section{低比特分层计算方法概述}
-AccelES 包括离线数据准备与在线查询。离线阶段对矩阵进行行重排、ReSparse 剪枝、量化与格式转换，将低比特表示和原始 FP32 表示分别存入 HBM。行重排后保留原始行号映射，使输出仍能对应数据库条目。在线阶段将查询量化，多个低精度核心并行完成粗筛，再根据候选行号读取原始 FP32 数据并重算。
-\thesisfig[1.00]{acceles/Two_Step_Solve_Topk_SpMV.pdf}{低比特预筛与高精度候选重算的两阶段流程}{fig:acc-workflow}{%
-如图\ref{fig:acc-workflow}所示，低比特阶段处理的是完整候选空间的压缩近似表示，高精度阶段处理的是候选集合对应的原始行。第一阶段的 ReSparse 和量化用于减少粗筛开销，第二阶段保留原始数据以避免将剪枝误差直接带入候选得分。系统同时支持只输出近似候选的 AccelES-INT6，以及执行 FP32 重算的 AccelES-FP32 两种配置。前者侧重候选生成吞吐，后者包含候选得分校正，实验分别评估两种配置。
+\subsection{问题背景}
+在推荐系统中，召回阶段先按用户查询与物品表示之间的相似度筛出候选，排序模型再对这些候选估计相关性\cite{huang2020embedding}。在检索增强生成中，查询来自用户问题，候选则是能够提供回答依据的文档或文本片段。检索器返回条目标识后，系统读取相应文本，与问题共同构成大语言模型的输入\cite{lewis2020retrieval}。图\ref{fig:acc-rag-retrieval}展示了数据对象与用户问题分别编码为稀疏嵌入和查询向量，再通过 Top-K SpMV 检索相似对象、供下游任务使用的过程。
+\accfig[0.80]{acceles/Retrieval_System.pdf}{检索系统中基于 Top-K SpMV 的嵌入相似度计算流程\cite{paretoes2026}}{fig:acc-rag-retrieval}{%
+采用 SPLADE 等方法构建文档的稀疏表示时，文档向量仅在部分特征维度具有非零权重\cite{formal2021splade}。图中的稠密查询向量为这些维度提供查询权重。计算相似度时，按文档向量的非零列索引读取查询向量在相应维度上的元素并累加乘积，无需逐一计算全部特征维度。
 }
 
-
-设 $\widehat A$ 为剪枝后的矩阵，$Q(\cdot)$ 为量化变换，低比特候选集合为
-\begin{equation}
- \mathcal{C}=\operatorname{CandidateSelect}(Q(\widehat A)Q(x),L).
-\end{equation}
-重算阶段对 $i\in\mathcal{C}$ 求 $s_i=A_ix$，再从候选得分中选择目标结果。其中，CandidateSelect 由各核局部候选的并集实现，候选覆盖同时受近似得分和局部容量约束。
-
-\section{面向 Top-K 计算的低比特近似与剪枝方法}
-\subsection{基于低比特量化的近似计算}
-AccelES 将 FP32 数值映射为 6 位有符号整数。对待量化对象 $v$，令 $a_{\max}=\max_j|v_j|$，采用
-\begin{align}
- S_v&=\frac{2^{B-1}}{a_{\max}},\\
- Q(v_j)&=\clip\left(\round(S_vv_j),-2^{B-1},2^{B-1}-1\right),\quad B=6.
- \label{eq:acc-quant}
-\end{align}
-全零对象单独映射为零，避免除零。矩阵与查询各自采用对其所有元素一致的正缩放因子，以使理想缩放不改变行间内积排序。舍入和饱和裁剪仍会引入非均匀误差，因此实际候选质量需要测量。
-
-低比特量化带来三方面作用。首先，非零数值字段缩短，提高总线中可容纳的有效记录数。其次，幅值较小的元素在舍入后可能变为零，进一步降低数据量。最后，整数乘法适合 FPGA 的位宽定制与 DSP 复用，减少实现同等并行度所需的资源。但若列索引和行边界未同步压缩，数值字段缩短的收益会受到元数据比例限制，故后续引入专门的数据格式。
-
-实验采用 4 至 6 位量化对比。6 位在所测试候选扩展设置下保持较高候选覆盖，5 位和4 位则可能分别引入最高约10\%和32.5\%的覆盖损失。综合传输成本与候选覆盖，本文选取 INT6 作为实验配置。若数据库向量得分高度接近，或其数值动态范围明显变化，应重新校准位宽与候选预算。
-
-\subsection{基于 ReSparse 的非零元素剪枝}
-量化之外，稀疏矩阵中仍可能包含大量对排序贡献较小的非零元素。ReSparse 按行比较元素绝对值，优先保留较大幅值元素，并通过验证查询选择保留比例。图\ref{fig:acc-resparse}给出剪枝示意。这里“小幅值”是启发式的贡献代理，并不意味着该元素对任意查询都不重要；实际影响还取决于查询分量。
-\thesisfig[0.62]{acceles/ReSparse.pdf}{ReSparse 按行保留主要非零元素的示意}{fig:acc-resparse}{%
-设保留比例为 $\rho$，第 $i$ 行非零数为 $z_i$，保留集合 $\mathcal{S}_i$ 包含该行绝对值最大的若干元素。若所有非零元素都超过用于识别小值的阈值，可保留该行以避免过度剪枝。原方案的阈值基于全矩阵绝对值均值，第三章将进一步讨论其对极高稀疏度数据的局限。保留数量的取整及短行处理应在实现中固定，以使离线编码和验证结果一致。
-}
-
+第\ref{chap:intro}章已给出 Top-K SpMV 的数学定义。算法\ref{alg:acc-topk}进一步展示其直接计算流程：将数据库向量按行组成稀疏矩阵 $A\in\mathbb R^{m\times n}$，对稠密查询向量 $q\in\mathbb R^n$，遍历矩阵中的非零元素，累加得到每个数据库向量与查询的内积，最后选出得分最高的 $K$ 个向量。该流程需读取 $\nnz(A)$ 个非零元素及其索引，生成长度为 $m$ 的得分数组，最终仅返回 $K$ 个得分及向量行号。
 
 \begin{algorithm}[htbp]
-\caption{用于低比特预筛的按行 ReSparse}
-\label{alg:resparse}
+\accalgowidth{0.82\textwidth}
+\caption{Top-K SpMV 的直接计算流程}
+\label{alg:acc-topk}
 \begin{algorithmic}[1]
-\REQUIRE 稀疏矩阵 $A$，保留比例 $\rho\in[0,1]$，小值判断阈值 $\mu$
-\ENSURE 剪枝矩阵 $\widehat A$
-\FOR{每个非空行 $A_i$}
-\STATE 获取非零索引集合 $\mathcal{N}_i$
-\IF{$\min_{j\in\mathcal{N}_i}|A_{ij}|>\mu$}
-\STATE $\mathcal{S}_i\leftarrow\mathcal{N}_i$
-\ELSE
-\STATE 按 $|A_{ij}|$ 降序排列非零元素
-\STATE 保留前 $\lceil\rho|\mathcal{N}_i|\rceil$ 个元素，并按数据格式要求处理空行
-\ENDIF
-\STATE 在 $\mathcal{S}_i$ 上复制数值，其余位置置零
+\REQUIRE 稀疏矩阵 $A\in\mathbb R^{m\times n}$，稠密查询向量 $q\in\mathbb R^n$，返回数量 $K$
+\ENSURE Top-K 得分 $v_{\mathrm{top}}$ 及对应行号 $i_{\mathrm{top}}$
+\STATE $y\leftarrow\mathbf 0_m$
+\FOR{each nonzero entry $(i,j,A_{ij})$ in $A$}
+\STATE $y_i\leftarrow y_i+A_{ij}q_j$
 \ENDFOR
-\STATE 返回 $\widehat A$
+\STATE $(v_{\mathrm{top}},i_{\mathrm{top}})\leftarrow\TopK(y,K)$
+\STATE \textbf{return} $(v_{\mathrm{top}},i_{\mathrm{top}})$
 \end{algorithmic}
 \end{algorithm}
 
-为分析剪枝误差，记删除集合为 $\mathcal{D}_i$，则
+\subsection{性能瓶颈与现有研究分析}
+以 Sp.CC\_zh 向量数据库为例，其中包含200 万条900 维稀疏向量，共有 $3.82\times10^7$ 个非零元素，存储矩阵的密度为2.12\%。对其执行 Top-100 SpMV，虽然最终只返回100 个向量的标识及其得分，直接计算仍须读取全部非零元素及其索引。在矩阵驻留片外、每个非零元素读取一次，并采用 FP32 数值与32 位列索引的条件下，仅数值和列索引就需传输约306 MB（$3.82\times10^7\times8$ B），对应约 $7.64\times10^7$ 次浮点运算。由第\ref{chap:intro}章式\eqref{eq:intensity}可得矩阵主体的算术强度约为0.25 FLOP/Byte；行边界与查询向量的访问还会使实际算术强度进一步降低。
+
+Roofline 模型将可达计算吞吐上界表示为 $\min(F_{\max},W_{\max}I)$，其中 $F_{\max}$、$W_{\max}$ 和 $I$ 分别为峰值算力、片外带宽和算术强度。CPU 与 GPU 的算力带宽比通常高于上述算术强度，因而完整 SpMV 计算处于存储带宽受限（memory-bound）区间\cite{williams2009roofline,bell2009}。增加乘加单元难以突破向量数据的供给上界，同时，独立执行 Top-K 排序还可能增加得分向量的写回、读取与同步开销。HBM 的多通道带宽能够提高矩阵数据供给能力，面向该算子的专用硬件则可将解码、行归约和局部 Top-K 候选维护连接成流水线，提高带宽利用率并减少中间结果搬运。
+
+现有 Top-K SpMV 加速方法主要从稀疏矩阵-向量乘法、Top-K 排序以及数值与稀疏结构压缩三个方面减少执行开销。Intel MKL、cuSPARSE 等库提供通用 SpMV 内核，CPU 实现可结合堆排序，GPU 实现可结合 Thrust 并行排序库\cite{wang2014intel,cusparse_2010}。多核重排和 GPU SpMV 优化通过调整非零元素分配、改善查询向量元素复用和线程负载均衡，提高给定矩阵上的处理效率\cite{trotter2023bringing,gao2024systematic}。这一路径能够复用成熟的计算库，但 SpMV 与 Top-K 排序仍是两个独立环节：前者生成所有稀疏向量的得分，后者从中确定得分最高的 $K$ 个结果。即使排序阶段不必对全部得分建立完整次序，SpMV 仍需读取向量数据库中所有向量的非零元素及其索引。
+
+面向 FPGA 的流式设计进一步缩短了数据供给与计算之间的路径。Serpens 利用 HBM 通道并行读取矩阵，并通过索引处理为乘加流水线提供非零元素\cite{serpens_2022}。其优化对象是完整 SpMV，输出仍为所有稀疏向量的得分。对于 Top-K 任务，若在行归约器之后连接片上 Top-K 候选维护单元，每个完成的向量得分即可参与比较，从而省去完整得分向量的片外写回。这种融合减少了 SpMV 与 Top-K 排序之间的中间结果搬运，输入矩阵的传输量仍由数值位宽及非零元素数决定。
+
+Parravicini 等人提出了一种基于 HBM FPGA 的稀疏嵌入相似度加速方案，将多核并行、BS-CSR 稀疏矩阵格式和局部 Top-K 维护相结合\cite{scaling_2021}。该方案将矩阵分配到多个 HBM 通道，并由对应计算核并行执行 SpMV。BS-CSR 格式在数据包内编码非零元素及行边界，支持以非零元素为粒度的解码和计算。每个向量的得分在归约后立即参与局部 Top-K 候选维护，因而无需将所有向量的得分写回片外。然而，局部候选维护并未减少输入矩阵的读取量。即使最终只返回少量向量，各通道仍须传输并处理所属向量分区中的全部非零元素。结合前述 Roofline 分析，压缩非零元素的数值字段位宽是进一步降低矩阵数据传输量的一条途径。然而，若直接以低比特计算结果作为最终输出，量化扰动可能改变 Top-K 边界附近向量的次序，所得候选得分也无法直接替代基于原始 FP32 数据计算的得分。
+
+大规模推荐系统常通过逐级缩减候选集控制排序成本。Covington 等人的 YouTube 推荐系统先从视频库召回候选，再用排序网络对较小的候选集进行精排\cite{covington2016youtube}。Wang 等人的 COLD 则在工业广告系统的“召回—粗排—精排”级联流程中设计受计算预算约束的粗排模型，进一步缩减候选集\cite{wang2020cold}。这些研究说明，逐级缩小候选集可以将高成本处理集中于少量结果。推荐系统的不同阶段可采用不同的评分模型，而本文的 Top-K SpMV 始终以原始 FP32 内积定义最终得分和排序。
+
+结合前述存储带宽受限的计算特性，本文借鉴分阶段缩小候选集的思路，通过阶段间精度分配优化 Top-K SpMV。第一阶段以低比特内积识别较大的候选集合，减少整个向量数据库的数据传输量。第二阶段只读取候选向量的原始数据，以 FP32 内积确定最终结果。扩大候选集可以容纳部分量化引起的名次偏移，但也会增加随机读取与重算开销。粗筛遗漏的真实高分向量无法在第二阶段恢复。因此，需要在候选保持率约束下共同确定量化位宽、元素保留比例与候选规模。
+
+降低位宽还会改变数据包中的开销构成。COO 为每个非零元素保存行、列坐标；CSR 用行指针记录各行区间；面向非零元素并行的打包格式还需提供包内边界信息。数值字段缩短后，列索引和行边界所占比例上升，固定指针槽位的填充会限制有效载荷。粗筛与精排在计算位宽和数据访问模式上均不同，前者顺序读取低比特矩阵，后者按候选行号随机访问原始 FP32 数据，因此需要分别设计匹配两阶段需求的计算核和稀疏数据编码格式。
+
+综上，本章面临两个层次的问题：算法层面需在候选保持率约束下减少粗筛阶段传输的非零元素数据，并控制精排阶段的候选规模；架构层面需利用 HBM 带宽和适配两阶段访问模式的专用编码格式和数据流架构，使数据传输量的减少转化为查询时延的下降。
+
+\subsection{核心观察与设计思路}\label{sec:acc-observation}
+Top-K SpMV 最终只返回少量高分向量。若对数据库中的所有向量均传输原始 FP32 数据并执行高精度内积，未进入结果的向量也产生 FP32 传输与乘加开销，形成\textbf{向量级精度冗余}。粗筛可以用低比特得分识别候选，将原始数据读取与 FP32 计算集中于候选向量，但前提是近似候选集合覆盖真实 Top-K 向量。图\ref{fig:analysis-candidates}从候选范围、量化位宽和真实高分向量的近似排序位置三个角度检验这一前提。
+\accfig[0.94]{acceles/Approximate_with_Top100_or_512.pdf}{候选范围、量化位宽与真实 Top-K 向量名次偏移的影响}{fig:analysis-candidates}{%
+图\ref{fig:analysis-candidates}(a) 以 Sp.GloVe 稀疏向量数据库为例，横轴为返回规模 $K$，纵轴为真实 Top-K 向量进入低比特候选集合的比例。当近似候选集大小设置为100 时，图中 $K=8$ 的候选保持率下降至40\%以下。将候选集大小扩大至512 后，图示各 $K$ 值均未出现候选遗漏。这说明量化可能改变高分向量的相对名次，而扩大候选集可为后续精排保留这些向量。
+}
+
+图\ref{fig:analysis-candidates}(b) 比较4-bit 至 6-bit 量化的候选保持率。6-bit 量化在图示实验中未造成候选遗漏。5-bit 量化的候选保持率最多下降约10\%，4-bit 量化的最大降幅为32.5\%。这里的损失指真实 Top-K 向量未进入近似候选集的比例增加。这说明位宽降低虽能减少向量数据库的数据量，却也增大了高分向量被遗漏的风险。
+
+图\ref{fig:analysis-candidates}(c)、(d) 进一步给出100 次查询中真实 Top-100 向量在低比特近似排序中的位置。Sp.GloVe 上最靠后的真实 Top-100 向量位于近似排序第159 位。在包含200 万条向量的 Sp.CC\_zh 上，该位置为第237 位。两者均未超出全局 Top-512 的候选范围，说明在所测查询中，扩大候选集能够容纳量化引起的最远名次偏移。
+
+据此，低比特粗筛无需恢复所有向量的精确得分次序，只需通过扩大候选集保留真实高分向量。候选集越大，后续精排需读取和计算的向量越多，因此量化位宽与候选集大小需要共同确定。
+
+冗余还存在于向量内部。小幅值非零元素可能对最终排序影响较小，却仍需占用传输带宽和乘加资源，形成\textbf{非零元素级冗余}。低比特量化能够使部分小幅值非零元素自然归零，而进一步剪除对排序贡献较小的非零元素，可在保持候选筛选准确性的同时减少计算与访存开销。
+
+基于上述思路，本章提出面向稀疏向量检索的低比特分层计算与软硬件协同优化方法——AccelES。第\ref{sec:acc-overview}至\ref{sec:acc-hardware}节将依次介绍其整体流程、近似计算策略、稀疏数据格式与硬件架构。
+
+\section{低比特分层计算方法概述}\label{sec:acc-overview}
+AccelES 的整体执行流程包括离线预处理与在线查询两个部分，如图\ref{fig:acc-workflow}所示。离线预处理时，AccelES 基于原始稀疏矩阵构建两种数据表示，分别为用于粗筛的 INT6 量化矩阵和用于精排的 FP32 原始矩阵。两种矩阵表示均预先加载至 HBM，并在后续查询过程中重复使用。在线查询时，AccelES 采用粗筛与精排相结合的两阶段计算策略。粗筛阶段根据低比特近似内积筛选候选向量，精排阶段仅对候选向量重新计算 FP32 内积，据此确定最终的 Top-K 结果。
+\begin{figure}[!htb]\centering
+\includegraphics[width=\linewidth,height=.35\textheight,keepaspectratio]{acceles/workflow-overview.pdf}
+\caption{AccelES 的离线预处理与在线查询流程}\label{fig:acc-workflow}
+\end{figure}
+
+离线预处理时，AccelES 将数据库向量随机重排并划分为 32 个分区，依次执行 ReSparse 剪枝（见第\ref{sec:acc-resparse}节）和 INT6 量化（见第\ref{sec:acc-quantization}节）。INT6 粗筛矩阵采用 Ultra-CSR 格式，支持顺序读取。FP32 原始矩阵采用 Random-CSR 格式，支持按索引随机读取候选向量。两种格式分别详见第\ref{sec:acc-ultracsr}节和第\ref{sec:acc-randomcsr}节。两种表示中的向量顺序一致，重排后的索引与实体标识一一对应。
+
+在线查询时，AccelES 将查询向量量化为 INT6。32 个粗筛核心（Q-core）并行计算整数内积，各自保留分区内得分最高的 16 个向量的索引。分区多核近似策略详见第\ref{sec:acc-candidate-selection}节。候选读取单元（Reader）按索引读取原始候选向量，送至共享的精排核心（F-core）与原始查询向量计算 FP32 内积。系统据此返回得分最高的 $K$ 个实体的标识及其得分。第\ref{sec:acc-qcore}至\ref{sec:acc-fcore}节将依次介绍 Q-core、候选向量读取与多通道仲裁机制，以及共享 F-core 的设计。
+
+\begin{figure}[H]\centering
+\includegraphics[width=\linewidth,height=.43\textheight,keepaspectratio]{acceles/Two_Step_Solve_Topk_SpMV.pdf}
+\caption{AccelES“粗筛—精排”两阶段 Top-K SpMV 数据流示意}\label{fig:acc-computation-example}
+\end{figure}
+图\ref{fig:acc-computation-example}以包含 10 个稀疏向量的向量数据库为例，展示了 AccelES 的两阶段计算过程。其中，$A$ 和 $q$ 分别表示原始 FP32 稀疏矩阵和查询向量，$Q_A$ 和 $Q_q$ 则表示二者经 INT6 量化后的结果。如图左侧所示，粗筛阶段通过低比特内积计算确定候选向量的索引集合 $\mathcal C=\{2,4\}$。如图右侧所示，精排阶段按索引直接读取原始候选向量，重新计算它们与 $q$ 的内积。将这些向量按行排列，记为 $A_{\mathcal C}$，则精排得分为 $y_{\mathcal C}=A_{\mathcal C}q$。硬件无需在存储器中另行构建该子矩阵。
+
+低比特量化还能够进一步减少非零元素级冗余。以图中的矩阵元素 $A_{1,0}=-0.01$ 为例，经 INT6 量化后，$(Q_A)_{1,0}=0$。因此，粗筛阶段无需存储和传输该元素，也无需执行相应的乘加运算。精排阶段仍基于原始 FP32 数据计算候选得分，避免量化误差直接影响候选向量之间的最终排序。
+
+\FloatBarrier
+\section{面向 Top-K SpMV 的低比特近似计算与剪枝方法}\label{sec:acc-method}
+
+针对第\ref*{sec:acc-observation}节分析的向量级精度冗余与非零元素级冗余，AccelES 分别从计算精度和非零元素数量两个方面优化 Top-K SpMV 的计算与访存开销。针对向量级精度冗余，AccelES 利用低比特量化完成全库向量的近似内积计算，并通过扩大候选集降低量化误差引起的真实 Top-K 向量遗漏风险。针对非零元素级冗余，AccelES 在量化自然归零的基础上，进一步利用 ReSparse 剪除对候选筛选影响较小的非零元素，减少粗筛阶段的数据传输量与乘加运算次数。
+
+低比特量化是上述两阶段计算方法的基础，其候选保持率也为确定 ReSparse 的剪枝强度提供了依据。本节首先介绍基于低比特量化的近似计算方法，随后阐述 ReSparse 的剪枝策略及参数搜索算法，最后介绍分区多核近似策略与 FP32 精排机制。
+
+
+
+\subsection{基于低比特量化的近似计算}
+\label{sec:acc-quantization}
+
+粗筛只需尽可能保留真实 Top-K 向量。即使近似内积改变了候选向量之间的相对次序，精排仍可依据原始 FP32 数据重新确定其排名。利用这一特性，AccelES 采用低比特整数表示数据库向量和查询向量，减少全库向量粗筛时的数据传输量与乘加开销。
+
+粗筛需要比较不同向量的内积。若各向量独立缩放，即使忽略舍入误差，原本较小的内积也可能因缩放因子较大而超过其他内积。为使整数得分可以直接比较，AccelES 对整个向量数据库采用统一的缩放因子，对每个查询向量则单独确定缩放因子。设 $A\in\mathbb{R}^{m\times n}$ 为 FP32 原始矩阵，采用 $B$-bit 有符号整数量化时，缩放因子 $S_A$ 和量化结果 $Q_A$ 分别为
+\begin{align}
+ S_A &= \frac{2^{B-1}}{\max_{i,j}|A_{ij}|},
+ \label{eq:acc-quant-scale}\\
+ (Q_A)_{ij} &=
+ \clip\!\left(
+ \round(S_A A_{ij}),
+ -2^{B-1},\,2^{B-1}-1
+ \right).
+ \label{eq:acc-quant}
+\end{align}
+其中，$\round(\cdot)$ 表示就近舍入，$\clip(\cdot)$ 将舍入结果裁剪至有符号整数的表示范围。$Q_A$ 在离线预处理时生成，可供多次查询复用。对于在线输入的查询向量 $q\in\mathbb{R}^{n}$，其缩放因子 $S_q$ 和量化结果 $Q_q$ 分别为
+\begin{align}
+ S_q &= \frac{2^{B-1}}{\max_j|q_j|},
+ \label{eq:acc-query-scale}\\
+ (Q_q)_j &=
+ \clip\!\left(
+ \round(S_q q_j),
+ -2^{B-1},\,2^{B-1}-1
+ \right).
+ \label{eq:acc-query-quant}
+\end{align}
+
+记 $y=Aq$ 为原始 FP32 内积得分向量，$\widetilde{y}=Q_AQ_q$ 为粗筛得到的整数得分向量。第 $i$ 个数据库向量的整数得分满足
 \begin{equation}
- |A_ix-\widehat A_ix|\leq\sum_{j\in\mathcal{D}_i}|A_{ij}||x_j|
- \leq\norm{x}_{\infty}\sum_{j\in\mathcal{D}_i}|A_{ij}|.
- \label{eq:prune-error}
+ \widetilde{y}_i
+ =\sum_{j:(Q_A)_{ij}\neq 0}
+ (Q_A)_{ij}(Q_q)_j
+ \approx S_A S_q\,y_i.
+ \label{eq:acc-quant-score}
 \end{equation}
-若所有行的总得分扰动均不超过 $\varepsilon$，且真实排序边界满足 $y_{(K)}-y_{(K+1)}>2\varepsilon$，则该界可给出 Top-K 集合不变的充分条件。该充分条件同时约束排序边界两侧的得分扰动。实际系统并不在线计算这一最坏情况界，而是通过离线候选保持率校准获得可用配置。
 
-原方案使用多个 $K$ 值下的加权候选指标搜索保留比例。实现时可先缓存每行按幅值排序的结果，再对不同 $\rho$ 进行验证，避免重复排序。有限查询上的候选保持率不一定严格随参数单调变化，因此搜索结果仍需通过独立查询验证，以检查所选配置的质量。
+对于同一查询，所有整数得分共享正的缩放系数 $S_A S_q$。因此，对任意两个数据库向量 $i$ 和 $j$，均有
+\[
+ \widetilde y_i>\widetilde y_j
+ \quad\Longleftrightarrow\quad
+ \frac{\widetilde y_i}{S_A S_q}>\frac{\widetilde y_j}{S_A S_q}.
+\]
+反量化只能将整数得分还原到原始内积的数值尺度，既不改变近似得分的排序，也无法消除舍入与裁剪引入的误差。因此，AccelES 直接在整数域内筛选候选向量，无需对全库向量的得分逐一反量化。
 
-\subsection{候选筛选与高精度重算}
-系统采用 32 个 Q-core，各自维护局部 Top-16，得到至多512 个候选。将矩阵预先按行随机重排，可减轻高相关结果集中于同一分区的概率，但不能从理论上消除这种情况。若某分区包含超过16 个真实重要候选，则局部截断可能造成遗漏，即使它们的量化得分完全正确。
+当第 $K$ 名附近的向量得分相近时，较小的量化误差也可能使真实 Top-K 向量跌出前 $K$ 名。为降低这类遗漏的风险，AccelES 将候选集大小由 $K$ 扩大至 $L$（$L>K$）。降低量化位宽 $B$ 可以减小非零元素的数值位宽，并使部分小幅值元素归零，从而省去相应的传输与乘加操作。但位宽越低，通常需要保留越多的候选向量才能维持相同的候选保持率，精排的随机访存与 FP32 计算开销也随之增加。
 
-因此，候选质量由量化、ReSparse 和分区截断共同决定。对每种配置均应计算式\eqref{eq:candidate-recall}，并在最终重算后检查式\eqref{eq:recall}。当 $K$ 增大或候选集中程度增强时，可增加局部保留数量，但会相应增加更新逻辑、候选传输和重算开销。
+本章主要考虑 $K\leq 100$ 的检索场景。图\ref{fig:analysis-candidates}表明，在所测查询中，采用 6-bit 量化并按近似得分选取全局 Top-512 时，候选集覆盖了全部真实 Top-100 向量。候选集大小相同时，4-bit 和 5-bit 量化均出现了候选遗漏。据此，AccelES 选取 $B=6$ 和 $L=512$，以取值范围为 $[-32,31]$ 的 INT6 数据完成粗筛。
 
-高精度重算通过原始矩阵恢复候选内的 FP32 得分，使后续排序不再依赖粗筛阶段的量化分数。重算采用相对于 INT6 更高精度的 FP32 运算，仍受浮点舍入误差影响。两阶段系统仍属于近似检索，因为候选遗漏无法由重算修复。
+\subsection{基于 ReSparse 的非零元素剪枝}
+\label{sec:acc-resparse}
 
-\section{面向分层计算的稀疏数据格式}
-\subsection{Ultra-CSR 流式数据格式}
-Ultra-CSR 面向第一阶段的顺序扫描，将每个非零记录划分为列索引、量化数值及行切换标志。在列数不超过1024 的配置下，列索引占10 位，INT6 数值占6 位，行标志占1 位，单个记录共17 位。因此512 位传输可容纳30 个记录，剩余2 位未使用。图\ref{fig:acc-ultracsr}对比不同格式的打包方式。
-\thesisfig[1.00]{acceles/Ultra-CSR.pdf}{Ultra-CSR 的非零元素打包与位宽利用}{fig:acc-ultracsr}{%
-对包内第 $t$ 个非零元素，设行切换标志为 $f_t$，解码器通过前缀和恢复相对行号。若包的起始行号为 $r_0$，在约定标志含义后可写为 $r_t=r_0+\sum_{u\leq t}f_u$。该编码适合按行连续组织的非空行。若连续空行需要保留原始行号，则单个切换位不足以表示跳跃，应采用外部行号映射或额外空行元数据。本文系统面向每行包含有效特征的嵌入数据，预处理仍应检查量化或剪枝后产生的空行。
+量化步长决定了哪些小幅值元素会被舍入为零。对量化后仍为非零的元素，若通过进一步降低位宽来扩大归零范围，其余元素的表示误差也会随之增大。为此，AccelES 采用 ReSparse 剪枝算法，在保持 INT6 位宽的同时，根据各向量中非零元素的幅值选择要保留的元素。剪枝在离线预处理时完成，在线查询无需逐元素判断是否保留。
+
+\textbf{基于非零元素幅值的剪枝策略。}
+给定原始稀疏矩阵 $A\in\mathbb{R}^{m\times n}$ 和查询向量 $q\in\mathbb{R}^{n}$，记第 $i$ 行非零元素的列索引集合为
+$\mathcal{N}_i=\{j\mid A_{ij}\neq 0\}$，
+剪枝后保留的列索引集合为 $\mathcal{S}_i$，删除的列索引集合为
+$\mathcal{D}_i=\mathcal{N}_i\setminus\mathcal{S}_i$。
+令 $\widehat{A}$ 表示剪枝后的稀疏矩阵，则剪枝操作对第 $i$ 个数据库向量的内积得分所引入的绝对误差满足
+\begin{equation}
+\begin{aligned}
+ \delta_i
+ &=\left|A_{i,:}q-\widehat{A}_{i,:}q\right|\\
+ &=\left|\sum_{j\in\mathcal{D}_i}A_{ij}q_j\right|\\
+ &\leq\sum_{j\in\mathcal{D}_i}|A_{ij}||q_j|\\
+ &\leq\norm{q}_{\infty}
+ \sum_{j\in\mathcal{D}_i}|A_{ij}|.
+\end{aligned}
+\label{eq:prune-error}
+\end{equation}
+
+在保留数量一定时，优先删除幅值较小的非零元素可使式\eqref{eq:prune-error}中的误差上界最小。在该上界中，查询向量只通过公共因子 $\norm{q}_{\infty}$ 影响误差大小。因此，即使事先未知查询向量，也可以在离线预处理时确定非零元素的保留次序。
+
+如图\ref{fig:acc-resparse}所示，ReSparse 对每个向量中的非零元素按幅值降序排列，按给定比例保留排在前面的元素。与对全库采用固定的幅值阈值相比，逐向量排序使保留数量随各向量的非零元素数变化。
+
+\accfig[0.62]{acceles/ReSparse.pdf}
+{ReSparse 基于行内幅值排序的非零元素剪枝示意}
+{fig:acc-resparse}{}
+
+对于非零元素幅值整体较大的稀疏向量，按固定比例剪枝可能引入较大的内积计算误差。为此，ReSparse 引入全局保护机制，将原始稀疏矩阵中所有元素的平均幅值定义为保护阈值 $\mu$，即
+\begin{equation}
+ \mu=\frac{1}{mn}
+ \sum_{i=0}^{m-1}\sum_{j=0}^{n-1}|A_{ij}|.
+ \label{eq:acc-resparse-threshold}
+\end{equation}
+由于全局平均幅值的计算包含零元素，$\mu$ 等于非零元素的平均幅值与矩阵密度的乘积。相较于仅依据非零元素计算平均幅值，该方法能够降低保护阈值，使更多稀疏向量满足保护条件，从而提高计算精度。具体而言，若稀疏向量中非零元素的最小幅值大于 $\mu$，则 ReSparse 跳过该向量的剪枝操作，保留其全部非零元素。
+
+设 $\rho\in[0,1]$ 为未受保护向量的非零元素保留比例，$z_i=|\mathcal{N}_i|$ 为第 $i$ 个向量的非零元素数。剪枝后保留的元素数为
+\begin{equation}
+ r_i=
+ \begin{cases}
+ 0, & z_i=0,\\[2pt]
+ z_i, & z_i>0 \ \text{且}\ \displaystyle\min_{j\in\mathcal{N}_i}|A_{ij}|>\mu,\\[4pt]
+ \lceil\rho z_i\rceil,
+ & \text{其他情况}.
+ \end{cases}
+ \label{eq:acc-resparse-keep}
+\end{equation}
+令 $\mathcal{S}_i$ 为第 $i$ 行中幅值最大的 $r_i$ 个非零元素对应的列索引集合，则剪枝后的矩阵可表示为
+\begin{equation}
+ \widehat{A}_{ij}=
+ \begin{cases}
+ A_{ij}, & j\in\mathcal{S}_i,\\
+ 0, & j\notin\mathcal{S}_i.
+ \end{cases}
+ \label{eq:acc-resparse-matrix}
+\end{equation}
+
+算法\ref{alg:resparse}给出了剪枝过程。记 $\mathcal P_i$ 为第 $i$ 个向量中按非零元素幅值降序排列的列索引序列，$\mathcal P$ 为所有这类序列的集合。对于同一向量数据库，$\mu$ 和 $\mathcal P$ 均只需计算一次。受整向量保护和向上取整的影响，$\rho$ 与全库实际保留的非零元素比例可能不同。
+
+\begin{algorithm}[!htbp]
+\accalgowidth{0.78\textwidth}
+\caption{基于向量内幅值排序的 ReSparse 剪枝算法}
+\label{alg:resparse}
+\small
+\begin{algorithmic}[1]
+\REQUIRE 原始稀疏矩阵 $A$，保留比例 $\rho$，排序索引 $\mathcal P$，保护阈值 $\mu$
+\ENSURE 剪枝后的稀疏矩阵 $\widehat A$
+\STATE $\widehat{A}\leftarrow\mathbf{0}$
+\FOR{each nonempty row $i$ in $A$}
+    \STATE $z_i\leftarrow|\mathcal P_i|$, $j_{\min}\leftarrow\operatorname{Last}(\mathcal P_i)$
+    \IF{$|A_{i,j_{\min}}|>\mu$}
+        \STATE $r_i\leftarrow z_i$
+    \ELSE
+        \STATE $r_i\leftarrow\lceil\rho z_i\rceil$
+    \ENDIF
+    \FOR{each $j$ in the first $r_i$ entries of $\mathcal P_i$}
+        \STATE $\widehat A_{ij}\leftarrow A_{ij}$
+    \ENDFOR
+\ENDFOR
+\STATE \textbf{return} $\widehat{A}$
+\end{algorithmic}
+\end{algorithm}
+
+\textbf{候选保持率约束下的保留比例搜索。}
+不同向量数据库中非零元素的幅值分布和向量间的得分差距各不相同，采用相同的 $\rho$ 可能造成不同程度的候选遗漏。因此，ReSparse 在离线预处理时利用校准查询向量 $q$ 为给定的向量数据库确定保留比例。
+
+对每个待评价的 $\rho$，先按算法\ref{alg:resparse}对 $A$ 剪枝，得到 $\widehat A_{\rho}$，再按式\eqref{eq:acc-quant-scale}和式\eqref{eq:acc-quant}对 $\widehat A_{\rho}$ 进行 INT6 量化，得到 $Q_A(\rho)$。记按整数得分 $Q_A(\rho)Q_q$ 在全库选出的前 $L$ 个向量的索引集合为 $\mathcal C^{\mathrm{global}}_L(\rho)$，其中 $L=512$。对于 $k\in\mathcal K=\{1,8,16,32,50,75,100\}$，以原始 FP32 得分 $Aq$ 确定真实 Top-$k$ 索引集合 $\mathcal T_k$，则校准查询的候选保持率为
+\begin{equation}
+ R_{\mathrm{cand}}@k(\rho)=
+ \frac{|\mathcal{T}_k\cap\mathcal C^{\mathrm{global}}_L(\rho)|}{k}.
+ \label{eq:acc-resparse-retention}
+\end{equation}
+
+为兼顾不同的返回规模，ReSparse 采用加权候选保持率指标
+\begin{equation}
+ M(\rho)=
+ \sum_{k\in\mathcal{K}}
+ \frac{R_{\mathrm{cand}}@k(\rho)}{k}.
+ \label{eq:acc-key-metric}
+\end{equation}
+权重 $1/k$ 使小 $k$ 下的候选遗漏对 $M(\rho)$ 影响更大。对于同一查询，排名靠前的向量同时属于多个真实 Top-$k$ 集合。若这类向量被遗漏，多个加权项会同时下降，因此搜索过程更倾向于保留排名靠前的向量。
+
+取 $\rho=1$ 时，所有非零元素均参与量化。ReSparse 以仅量化时的加权指标 $M(1)$ 为基准，选取满足下式的保留比例
+\begin{equation}
+ M(\rho)>\tau M(1).
+ \label{eq:acc-resparse-constraint}
+\end{equation}
+为严格控制 ReSparse 剪枝引入的额外精度损失，本章将相对精度阈值设定为 $\tau=0.9999$。根据式\eqref{eq:acc-resparse-constraint}，在校准查询下，剪枝后的加权候选保持率指标相对于仅执行 INT6 量化时的下降幅度小于 $0.01\%$，各返回规模下的候选保持率及分区多核近似策略对检索准确性的影响将在第\ref{sec:acc-evaluation}节中进一步评估。
+
+\begin{algorithm}[!htb]
+\accalgowidth{0.75\textwidth}
+\caption{候选保持率约束下的 ReSparse 保留比例搜索}
+\label{alg:resparse-search}
+\linespread{1.12}\small
+\begin{algorithmic}[1]
+\REQUIRE 原始稀疏矩阵 $A$，校准查询向量 $q$，相对精度阈值 $\tau$
+\ENSURE 已评价配置中满足约束的最小保留比例 $\rho^*$
+\STATE $low\leftarrow 0$, $high\leftarrow 1$, $\rho^*\leftarrow 1$, $\mathcal H\leftarrow\{1\}$
+\STATE $L\leftarrow512$, $\mathcal K\leftarrow\{1,8,16,32,50,75,100\}$
+\STATE $\mathcal P\leftarrow\operatorname{SortByMagnitude}(A)$, $\mu\leftarrow\frac{1}{mn}\sum_{i,j}|A_{ij}|$
+\STATE $y\leftarrow Aq$, $Q_q\leftarrow\operatorname{Quantize}(q)$
+\STATE $\mathcal T_k\leftarrow\operatorname{Top}_k(y)$ for each $k\in\mathcal K$
+\STATE $\mathcal C^{\mathrm{global}}_L(1)\leftarrow\operatorname{Top}_L(\operatorname{Quantize}(A)Q_q)$
+\STATE Evaluate $M(1)$ using Eq.~\eqref{eq:acc-key-metric}
+\WHILE{\textbf{true}}
+    \STATE $\rho\leftarrow\operatorname{round}((low+high)/2,3)$
+    \IF{$\rho\in\mathcal H$}
+        \STATE \textbf{break}
+    \ENDIF
+    \STATE $\mathcal H\leftarrow\mathcal H\cup\{\rho\}$
+    \STATE $\widehat A_{\rho}\leftarrow\operatorname{ReSparse}(A,\rho,\mathcal P,\mu)$
+    \STATE $Q_A(\rho)\leftarrow\operatorname{Quantize}(\widehat A_{\rho})$
+    \STATE $\mathcal C^{\mathrm{global}}_L(\rho)\leftarrow\operatorname{Top}_L(Q_A(\rho)Q_q)$
+    \STATE Evaluate $M(\rho)$ using Eq.~\eqref{eq:acc-key-metric}
+    \IF{$M(\rho)>\tau M(1)$}
+        \STATE $high\leftarrow\rho$, $\rho^*\leftarrow\rho$
+    \ELSE
+        \STATE $low\leftarrow\rho$
+    \ENDIF
+\ENDWHILE
+\STATE \textbf{return} $\rho^*$
+\end{algorithmic}
+\end{algorithm}
+
+由式\eqref{eq:prune-error}可知，增大非零元素保留比例 $\rho$ 能够减小剪枝误差上界，通常有利于提高候选筛选的准确性。考虑到每次配置评价均需执行矩阵剪枝、量化及相似度计算，ReSparse 利用上述特性，采用启发式二分搜索策略确定满足精度约束的保留比例，以减少配置评价次数，降低离线预处理开销。
+
+如算法\ref{alg:resparse-search}所示，每轮迭代选取当前搜索区间的中点作为待评价的保留比例，并将其舍入至小数点后三位。若当前配置满足式\eqref{eq:acc-resparse-constraint}，则降低搜索区间的上界，进一步提高剪枝强度；否则，提高搜索区间的下界，以减小剪枝引入的精度损失。搜索过程中，利用集合 $\mathcal H$ 记录已评价的保留比例。当待评价的保留比例与历史记录重复时，算法终止并返回搜索过程中满足精度约束的最小保留比例 $\rho^*$。
+
+为进一步降低离线预处理开销，ReSparse 在各轮迭代中复用预先计算的行内幅值排序结果 $\mathcal P$ 与全局保护阈值 $\mu$，仅根据当前保留比例调整各稀疏向量的非零元素保留数量，避免重复排序。搜索结束后，AccelES 将保留比例 $\rho^*$ 对应的量化矩阵 $Q_A(\rho^*)$ 作为在线查询阶段的 INT6 粗筛矩阵，简记为 $Q_A$。精排阶段则使用未经剪枝与量化的 FP32 原始矩阵 $A$，以重新计算候选向量的相似度得分。
+
+%----------------------------------------------------
+\subsection{分区多核近似策略}
+\label{sec:acc-candidate-selection}
+
+为充分利用 HBM 的多通道访存带宽，AccelES 采用多核并行架构执行粗筛阶段的相似度计算。根据第\ref{sec:acc-quantization}节的分析，粗筛阶段需要从全部数据库向量中筛选出 $L=512$ 个候选向量。若采用全局 Top-512 筛选策略，则需要汇聚各计算核产生的相似度得分，或对各核的局部排序结果进行合并，带来额外的跨核通信与同步开销。为此，AccelES 采用分区多核近似策略，将全局候选筛选分解为多个相互独立的局部候选筛选任务。
+
+具体而言，Alveo U280 平台提供 32 个 HBM 伪通道，AccelES 将向量数据库划分为 $P=32$ 个分区，并为每个分区配置独立的Q-core。各 Q-core 并行读取所属分区的矩阵数据并计算近似内积，仅维护当前分区内得分最高的 $\ell=L/P=16$ 个候选向量。粗筛结束后，直接汇总 32 个 Q-core 输出的局部 Top-16 候选，以其并集近似全局 Top-512 结果。该策略避免了粗筛阶段的跨核得分比较与全局候选维护，同时降低了单个计算核的排序资源开销。
+
+记第 $p$ 个分区的向量索引集合为 $\mathcal{I}_p$，粗筛阶段的近似得分向量为 $\widetilde{y}=Q_AQ_q$，则各分区的局部候选集合 $\mathcal{C}_p$ 及汇总后的候选集合 $\mathcal{C}$ 可表示为
+\begin{equation}
+\begin{aligned}
+ \mathcal{C}_p
+ &=\operatorname{Top}_{\ell}\!
+ \left(\{(i,\widetilde{y}_i)\mid i\in\mathcal{I}_p\}\right),\\
+ \mathcal{C}
+ &=\bigcup_{p=1}^{P}\mathcal{C}_p,
+ \qquad |\mathcal{C}|\leq P\ell.
+\end{aligned}
+\label{eq:acc-candidates}
+\end{equation}
+其中，$\operatorname{Top}_{\ell}(\cdot)$ 返回得分最高的至多 $\ell$ 个向量对应的行索引。
+
+分区多核近似策略在降低候选筛选开销的同时，也可能引入额外的精度损失。由于各分区保留的候选数量固定，当高分向量集中于同一分区时，部分得分位列全局前 512 名的向量可能因未进入该分区的前 16 名而被淘汰。为缓解这一问题，AccelES 在离线预处理阶段对数据库矩阵进行随机行重排（Shuffle），再将其均匀划分至各 HBM 伪通道，从而降低高分向量集中于少数分区的概率。
+
+从概率角度分析，经过随机行重排后，每个向量被分配至任一分区的概率均为 $1/P$。对于全局近似得分排名为 $r$ 的向量，共有 $r-1$ 个向量的排名高于该向量。记其中与该向量处于同一分区的向量数量为 $X_r$。当数据库规模远大于候选集合规模时，$X_r$ 近似服从二项分布 $\operatorname{Binomial}(r-1,1/P)$，其期望为
+\begin{equation}
+ \mathbb{E}[X_r]\approx\frac{r-1}{P}.
+ \label{eq:acc-shuffle-expectation}
+\end{equation}
+当 $X_r<\ell$ 时，该向量能够进入所属分区的局部 Top-$\ell$ 候选集合。因此，该向量被保留的概率可表示为
+\begin{equation}
+ \Pr(X_r<\ell)
+ \approx\sum_{j=0}^{\min(\ell-1,r-1)}
+ \binom{r-1}{j}
+ \left(\frac{1}{P}\right)^j
+ \left(1-\frac{1}{P}\right)^{r-1-j}.
+ \label{eq:acc-shuffle-probability}
+\end{equation}
+
+在 AccelES 采用的 $P=32$、$\ell=16$ 配置下，对于全局近似得分排名第 100 的向量，其所在分区内排名更高的向量数量期望仅为 $99/32\approx3.09$。根据式\eqref{eq:acc-shuffle-probability}，该向量被局部 Top-16 保留的概率超过 $99.99\%$。即使全局近似排名下降至第 200 名，其保留概率仍超过 $99.9\%$。由此可见，随机行重排与扩大候选集合相结合，能够为量化和剪枝引起的排名偏移提供一定的容错空间，使分区多核近似策略在降低候选筛选开销的同时，仍以较高的概率保留排名靠前的向量。第\ref{sec:acc-evaluation}节将通过消融实验进一步评估该策略对候选保持率的影响。
+
+% --------------------------------------------------
+
+
+\section{面向分层计算的稀疏数据格式}\label{sec:acc-format}
+低比特量化与 ReSparse 剪枝降低了非零元素的数值位宽，并减少了参与计算的非零元素数量。然而，在给定的 HBM 传输位宽下，单次访存能够传输的非零元素数量还取决于稀疏矩阵的编码方式。粗筛阶段需要顺序读取整个 INT6 粗筛矩阵，要求存储格式兼顾高效的数据压缩与并行解码能力。精排阶段则仅需访问少量候选向量，要求存储格式支持基于行索引的快速随机访问。针对上述两种访存模式，本节分别设计面向流式访问的 Ultra-CSR 格式与面向随机行访问的 Random-CSR 格式，以提高两个计算阶段的数据访问效率。
+% --------------------------------
+
+\subsection{面向流式访问与并行解码的 Ultra-CSR 存储格式}
+\label{sec:acc-ultracsr}
+
+粗筛阶段需要顺序读取稀疏矩阵中的全部非零元素，其计算吞吐率直接受限于 HBM 的非零元素供给速率。为充分发挥低比特量化与硬件并行计算的性能优势，稀疏矩阵存储格式需要同时具备较高的存储密度与非零元素级并行编解码能力。
+
+\textbf{现有稀疏存储格式的局限性。}
+COO（Coordinate Format）与 CSR（Compressed Sparse Row）是两种广泛使用的稀疏矩阵存储格式\cite{bell2009implementing}。COO 采用三元组 $(x,y,val)$ 分别存储每个非零元素的行索引、列索引及数值。由于各非零元素之间不存在编解码依赖，COO 天然支持非零元素级并行处理。然而，显式存储每个非零元素的行列索引会占用大量传输带宽。当三个字段均采用 32 位表示时，每个非零元素占用 96 位，单个 512 位 HBM 数据包仅能容纳 5 个非零元素，限制了单位带宽下的计算吞吐率。
+
+CSR 通过行指针数组（$ptr$）记录各行非零元素的起始位置，消除了 COO 中重复存储的行索引。由于各行包含的非零元素数量不同，解析固定数量的非零元素所需的行指针数量也随之变化，导致行索引恢复过程依赖于矩阵的非零元素分布，难以直接支持固定粒度的非零元素级并行编解码。
+
+为兼顾 CSR 的存储效率与 COO 的并行处理能力，Parravicini 等人提出 BS-CSR 格式\cite{scaling_2021}，将每个固定宽度的数据包组织为独立的 CSR 数据块，并在包内设置定长行指针数组，记录各行非零元素的累积数量。该设计消除了数据包内各字段长度的不确定性，便于硬件并行解析多个非零元素。然而，为适应不同的非零元素分布，BS-CSR 需要按照最大可能的行边界数量预留指针空间，并对未使用的指针槽位进行零填充（Zero Padding），造成额外的传输带宽开销。
+
+\accfig[1.00]{acceles/Ultra-CSR.pdf}
+{COO、BS-CSR 与 Ultra-CSR 的数据组织及传输位宽利用情况对比}
+{fig:acc-ultracsr}
+
+如图\ref{fig:acc-ultracsr}所示，在列索引占用 10 位、非零元素采用 FP32 表示的情况下，BS-CSR 格式的单个 512 位数据包可容纳 11 个非零元素。将数值位宽降低至 6 位后，单包容量增加至 24 个非零元素，但每个行指针也需要占用 5 位。以仅需 3 个有效行指针的数据包为例，其余 21 个指针槽位的零填充将占用 105 位，加上剩余的 8 位未使用空间，共浪费 113 位传输位宽，占数据包总位宽的 $22.1\%$。随着数值位宽的降低，行指针数组的填充开销进一步制约了低比特量化带来的带宽收益。
+
+\textbf{基于行切换标志的紧凑编码。}
+为消除定长行指针数组的填充开销，AccelES 提出 Ultra-CSR 存储格式。考虑到粗筛阶段按照行顺序连续访问非零元素，且稀疏嵌入矩阵中的每一行均包含非零元素，相邻非零元素的行号差仅可能为 0 或 1。利用这一特性，Ultra-CSR 为每个非零元素分配 1 位行切换标志（$flag$），即可完整记录行边界信息。
+
+设第 $t$ 个非零元素的行号为 $r_t$，则其行切换标志 $f_t$ 定义为
+\begin{equation}
+ f_t=
+ \begin{cases}
+ 0, & r_t=r_{t-1},\\
+ 1, & r_t=r_{t-1}+1.
+ \end{cases}
+ \label{eq:acc-ultracsr-flag}
+\end{equation}
+当相邻非零元素属于同一行时，行切换标志为 0；当当前非零元素为新一行的首个元素时，行切换标志为 1。
+
+如图\ref{fig:acc-ultracsr}所示，Ultra-CSR 将每个非零元素编码为 $(flag,y,Qval)$ 三元组，其中行切换标志占 1 位，列索引占 10 位，INT6 量化数值占 6 位，合计仅需 17 位。因此，单个 512 位 HBM 数据包能够同时传输 30 个非零元素，位宽利用率达到 $510/512=99.61\%$。由于各非零元素均采用定长编码，Ultra-CSR 无需额外的行指针填充，其单包传输容量也不受行内非零元素数量的影响。
+
+\begin{table}[htbp]
+\centering
+\caption{不同稀疏存储格式在 512 位数据包下的传输能力对比}
+\label{tab:acc-format-compare}
+\begin{tabularx}{\textwidth}{Xccccc}
+\toprule
+存储格式 & 行信息 & 列索引 & 数值 & 单元素位宽 & 每包非零元素数 \\
+\midrule
+COO          & 32 位 & 32 位 & 32 位 & 96 位 & 5  \\
+FP32 BS-CSR & 4 位  & 10 位 & 32 位 & 46 位 & 11 \\
+INT6 BS-CSR & 5 位  & 10 位 & 6 位  & 21 位 & 24 \\
+Ultra-CSR    & 1 位  & 10 位 & 6 位  & 17 位 & 30 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+表\ref{tab:acc-format-compare}比较了不同存储格式的非零元素传输能力。在相同的 HBM 传输位宽下，Ultra-CSR 的单包非零元素容量分别为 COO 和 FP32 BS-CSR 的 6 倍和 2.73 倍。即使采用相同的 INT6 数值表示，Ultra-CSR 仍可通过优化行边界编码，将单包非零元素容量由 24 个提高至 30 个，进一步提升 $25\%$ 的传输能力。由于粗筛阶段的计算性能主要受限于访存带宽，且各计算核采用非零元素级并行与全流水线执行架构，在解码与计算能力匹配数据供给速率的条件下，非零元素传输能力的提升可直接转化为粗筛阶段计算吞吐率的提升。
+
+\textbf{基于 Popcount 的并行解码。}
+Ultra-CSR 的定长编码使解码器能够通过固定位切片并行提取全部非零元素的列索引与量化数值。然而，行切换标志采用相邻元素之间的行号差进行编码，若按照 $r_t=r_{t-1}+f_t$ 逐元素恢复行号，则包内 30 个非零元素之间将形成串行数据依赖，限制解码吞吐率。
+
+为消除上述串行依赖，AccelES 将行号恢复转换为并行前缀计数问题。对于数据包内任一非零元素，其相对于上一数据包末尾元素的行号增量，等于当前数据包起始位置至该元素之间的累计换行次数。因此，通过 Popcount（Population Count）操作统计对应标志位序列中 1 的数量，即可直接计算各非零元素的行号增量。
+
+设当前数据包的行切换标志序列为
+$\mathbf{f}=(f_0,f_1,\ldots,f_{29})$，
+上一数据包末尾非零元素的行号为 $r_{\mathrm{prev}}$，则包内第 $t$ 个非零元素的行号可表示为
+\begin{equation}
+\begin{aligned}
+ \Delta r_t
+ &=\operatorname{Popcount}(f_0,f_1,\ldots,f_t)
+ =\sum_{u=0}^{t}f_u,\\
+ r_t&=r_{\mathrm{prev}}+\Delta r_t,
+ \qquad 0\leq t<30.
+\end{aligned}
+\label{eq:acc-ultracsr-popcount}
+\end{equation}
+其中，$\Delta r_t$ 表示第 $t$ 个非零元素的行号偏移量。各位置的偏移量均可直接根据行切换标志序列独立计算，无需等待前一元素的行号恢复结果。
+
+以图\ref{fig:acc-ultracsr}中的数据包为例，上一数据包的末尾行号为 2，当前数据包中索引为 9、19 和 29 的行切换标志为 1，其余标志均为 0。对各位置对应的标志位前缀并行执行 Popcount 操作，可得到
+\begin{equation}
+ \Delta r_t=
+ \begin{cases}
+ 0, & 0\leq t\leq8,\\
+ 1, & 9\leq t\leq18,\\
+ 2, & 19\leq t\leq28,\\
+ 3, & t=29.
+ \end{cases}
+ \label{eq:acc-ultracsr-offset}
+\end{equation}
+将各位置的行号偏移量分别与基准行号 2 相加，即可并行恢复全部 30 个非零元素的行号。当前数据包的末尾行号随后作为下一数据包的解码基准，实现跨数据包的连续解码。
+
+在硬件实现上，AccelES 采用树形加法器并行执行各位置的 Popcount 操作。对于包含 $N_{\mathrm{pack}}$ 个非零元素的数据包，树形加法器通过逐级并行合并部分计数结果，将串行累加的逻辑深度由 $\mathcal{O}(N_{\mathrm{pack}})$ 降低至 $\mathcal{O}(\log_2 N_{\mathrm{pack}})$。以包含 30 个非零元素的数据包为例，最长标志位序列的计数仅需经过 5 级加法，且各级加法器的操作数位宽均不超过 5 位。较浅的逻辑深度与较小的运算位宽有效缩短了组合逻辑的关键路径延迟，使多级加法运算能够在单个时钟周期内完成。结合列索引与量化数值的并行提取，每个 Q-core 每周期可并行解码 30 个非零元素，使解码吞吐率与 HBM 的数据供给速率相匹配。
+
+% ---------------------------------------
+
+\subsection{面向随机行访问的 Random-CSR 存储格式}
+\label{sec:acc-randomcsr}
+
+Ultra-CSR 通过紧凑的数据编码与并行解码机制提高了粗筛阶段的流式访存效率。经过粗筛后，精排阶段仅需访问少量候选向量，矩阵的访存模式由全量顺序访问转变为离散的随机行访问。由于候选向量的行索引由在线查询结果决定，其在原始稀疏矩阵中的存储位置具有不确定性，因此精排阶段的存储格式需要支持候选向量的快速定位与行内非零元素的并行读取。
+
+\textbf{现有存储格式的随机访问局限性。}
+Ultra-CSR 利用相邻非零元素之间的行切换标志压缩行索引，其行号恢复依赖于前序数据包的解码结果，难以根据给定的行索引直接定位目标向量。传统 CSR 虽然能够通过行指针数组实现随机行访问，但其行指针记录的是非零元素在连续数组中的偏移量，仍需进一步确定目标向量对应的数据包地址及包内偏移。此外，列索引与数值通常采用独立数组存储，读取候选向量需要分别访问多个存储区域，增加了随机访存与数据重组开销。
+
+为此，AccelES 提出 Random-CSR 存储格式，将 CSR 的行指针定位机制与 Ultra-CSR 的定长编码方式相结合，通过行元数据直接定位候选向量所在的数据包，将离散的候选向量访问转换为多个独立的连续数据包读取操作。
+
+\textbf{基于行元数据的随机访问编码。}
+如图\ref{fig:acc-randomcsr}所示，Random-CSR 由行元数据数组（$rowPtr$）与非零元素数据包数组（$pack$）组成。其中，$rowPtr$ 记录各稀疏向量在数据包数组中的存储位置，$pack$ 则按照行顺序连续存储原始稀疏矩阵中的非零元素。
+
+\accfig[0.73]{acceles/Random-CSR.pdf}
+{Random-CSR 的行元数据与非零元素数据包组织方式}
+{fig:acc-randomcsr}{%
+行元数据数组 $rowPtr$ 记录各稀疏向量的起始数据包编号及所占数据包数量，数据包数组 $pack$ 采用定长编码存储非零元素的行切换标志、列索引及 FP32 数值。
 }
 
+对于原始稀疏矩阵 $A$ 的第 $i$ 行，Random-CSR 将其行元数据表示为
+\begin{equation}
+ rowPtr_i=(start_i,length_i),
+ \label{eq:acc-randomcsr-rowptr}
+\end{equation}
+其中，$start_i$ 占用 32 位，表示该行首个非零元素所在的数据包编号；$length_i$ 占用 8 位，表示该行全部非零元素覆盖的数据包数量。因此，给定候选行索引 $i$，通过一次行元数据查询即可确定目标向量对应的数据包访问区间
+\begin{equation}
+ \mathcal{B}_i=[start_i,start_i+length_i).
+ \label{eq:acc-randomcsr-range}
+\end{equation}
+通过直接记录起始数据包编号与访问长度，Random-CSR 简化了候选行索引到 HBM 访问地址的转换过程，使硬件能够直接发起连续的数据包读取请求。
 
-相比为每个元素携带完整行坐标，行标志显著降低重复信息。相比以固定数量行指针填充传输包的设计，按非零元素编码避免了大量无效指针槽位。它使解码与后续乘加都能围绕固定记录数建立并行流水，而无需令每个硬件通道只处理一整行。
-
-\subsection{Random-CSR 随机访问数据格式}
-第二阶段依据候选行号访问原始 FP32 数值，数据流由全量顺序扫描转为少量离散行读取。Random-CSR 在 CSR 行指针定位的基础上，将行起始位置、包内偏移和突发长度组织为硬件可直接使用的元数据，从而降低候选行寻址与数据包重组的开销。
-\thesisfig[0.73]{acceles/Random-CSR.pdf}{Random-CSR 的行元数据与 FP32 数据包组织}{fig:acc-randomcsr}{%
-Random-CSR 包含行元数据和数据包两部分。行元数据记录首包位置及所需包数，数据包保存 FP32 非零值、列索引和边界信息。Reader 根据行号获取包区间，再处理首包中的起始偏移和末包中的结束边界。所使用的数据包支持10 个 FP32 非零元素的并行处理，包格式同时预留控制字段，使数据定位与并行处理保持一致。
-}
+在非零元素编码方面，Random-CSR 沿用 Ultra-CSR 的行切换标志编码机制，同时保留精排所需的原始 FP32 数值。每个非零元素由 1 位行切换标志、10 位列索引和 32 位浮点数值组成，合计占用 43 位。如图\ref{fig:acc-randomcsr}所示，按 43 位紧凑排列时，一个 512 位数据包最多可容纳 11 个非零元素，共占用 473 位。AccelES 在硬件实现中采用每包 10 个非零元素的配置，与第\ref{sec:acc-fcore}节中 F-core 的 10 路并行乘法相匹配。
 
 
-两种格式共同体现了按阶段选择表示的原则。Ultra-CSR 以扫描吞吐为目标，Random-CSR 以候选定位和读取为目标。保留两份矩阵会增加静态存储及预处理成本，因此该方案更适合数据库相对稳定且存在多次查询的场景；频繁更新数据库时，需额外评估索引和数值副本维护成本。
+%-------------------------------------
+\subsection{两阶段存储与访存开销分析}
+\label{sec:acc-storage-analysis}
 
-\section{面向分层计算的 FPGA 异构加速架构}
+AccelES 通过额外存储低比特粗筛矩阵，减少在线查询过程中的高精度数据访问。设原始 FP32 矩阵 $A\in\mathbb{R}^{m\times n}$ 的非零元素数量为 $z=\nnz(A)$，经过 ReSparse 剪枝与 INT6 量化后的非零元素保留率为 $\alpha=\nnz(Q_A)/z$。
+
+\textbf{静态存储开销。}
+Ultra-CSR 与 Random-CSR 分别采用 17 位和 43 位定长编码，在本章的硬件配置下，每个 512 位数据包分别存储 30 个和 10 个非零元素，Random-CSR 额外维护每行 40 位的元数据。忽略分区末尾填充与元数据对齐开销，两种格式的总编码数据量及 HBM 存储开销分别为
+\begin{align}
+ S_{\mathrm{total}}
+ &=(43+17\alpha)z+40m,
+ \label{eq:acc-total-storage}\\
+ S_{\mathrm{HBM}}
+ &\approx512z\left(\frac{\alpha}{30}
+ +\frac{1}{10}\right)+40m.
+ \label{eq:acc-hbm-storage}
+\end{align}
+上述存储量均以比特为单位。低比特粗筛矩阵引入的额外存储开销随非零元素保留率 $\alpha$ 的降低而减小。
+
+\textbf{在线访存开销。}
+以每包容纳 11 个非零元素的 FP32 打包 CSR 为基准，全量 FP32 计算与粗筛阶段的数据包读取数量分别为
+\begin{equation}
+ N_{\mathrm{FP32}}\approx\frac{z}{11},
+ \qquad
+ N_{\mathrm{coarse}}\approx\frac{\alpha z}{30}.
+ \label{eq:acc-coarse-access}
+\end{equation}
+因此，粗筛阶段的数据访问量仅为全量 FP32 计算的 $11\alpha/30$。即使 $\alpha=1$，仅通过低比特量化与存储格式优化即可减少约 $63.3\%$ 的数据访问量，ReSparse 剪枝与量化归零则进一步放大了这一收益。
+
+精排阶段仅访问候选集合 $\mathcal{C}$ 对应的原始向量。设候选向量 $i$ 的非零元素数量及起始包内偏移分别为 $z_i$ 和 $o_i$，则在不考虑数据包复用的情况下，精排阶段的数据包读取数量为
+\begin{equation}
+ N_{\mathrm{refine}}
+ =\sum_{i\in\mathcal{C}}
+ \left\lceil\frac{o_i+z_i}{10}\right\rceil.
+ \label{eq:acc-refine-packets}
+\end{equation}
+记候选行元数据的读取开销为 $N_{\mathrm{meta}}$ 个数据包，则 AccelES 相对于全量 FP32 计算的数据访问量削减比例为
+\begin{equation}
+ \eta_{\mathrm{mem}}
+ \approx1-\frac{11\alpha}{30}
+ -\frac{11}{z}
+ (N_{\mathrm{refine}}+N_{\mathrm{meta}}).
+ \label{eq:acc-memory-reduction}
+\end{equation}
+
+由式\eqref{eq:acc-memory-reduction}可知，在候选规模与候选向量平均长度基本稳定的条件下，精排阶段的相对访存开销随数据库规模增大而降低。在本章实验中，随着数据库规模由 40 万行增至 1500 万行，精排阶段访问的 512 个候选向量占比由 $0.128\%$ 降至 $0.0034\%$。因此，大规模检索场景下的整体访存收益主要取决于粗筛矩阵的非零元素保留率与存储格式的压缩效率。第\ref{sec:acc-evaluation}节将进一步验证上述分析。
+%---------------------------------------------------
+
+\section{面向分层计算的 FPGA 异构加速架构}\label{sec:acc-hardware}
+第\ref{sec:acc-method}节介绍了低比特粗筛与 FP32 精排相结合的两阶段计算策略，第\ref{sec:acc-format}节针对两个阶段的访存特征设计了相应的稀疏矩阵存储格式。粗筛阶段需要并行扫描各分区的低比特矩阵，而精排阶段仅需根据候选索引随机访问少量原始向量。针对两个阶段在计算规模、数值精度及访存模式上的差异，AccelES 设计了异构多核加速架构，将各低比特粗筛核心与 HBM 伪通道一一对应，并通过各通道独立的候选读取单元，将候选数据汇聚至共享的 FP32 精排核心。
+
 \subsection{加速器整体架构}
-图\ref{fig:acc-arch}展示32 个 Q-core 与1 个 F-core 组成的异构系统。量化矩阵分区存储于32 个 HBM 通道，每个 Q-core 独立处理所属分区。粗筛完成后，各通道 Reader 依据局部候选读取原始数据，仲裁器合并返回的数据流，交给 F-core 重算。完整配置工作频率为200 MHz。
-\thesisfig[1.00]{acceles/Architecture_Overview.pdf}{AccelES 的多 Q-core 与 F-core 协同架构}{fig:acc-arch}{%
-系统将大量并行资源用于占据主要数据量的低精度阶段，而不是为每个通道配置完整高精度核心。候选数量远小于数据库行数时，单个共享重算核心能够以较低资源代价处理第二阶段。然而，当候选预算增大或候选行显著变长时，F-core 可能转为关键瓶颈，应通过阶段时间和队列占用评估资源比例。
-}
+
+如图\ref{fig:acc-arch}所示，AccelES 的异构多核架构由 32 个量化计算核（Quantized Computation Core，Q-core）、32 个候选读取单元（Reader）及 1 个共享浮点计算核（Floating-Point Computation Core，F-core）组成。INT6 粗筛矩阵与 FP32 原始矩阵采用一致的行分区策略，映射至 32 个 HBM 伪通道。各 Q-core 并行读取所属分区的 Ultra-CSR 数据包，通过流水线完成索引解码、INT6 逐元素乘法、行内归约及局部 Top-16 候选维护。
+
+\begin{figure}[!htb]\centering
+\includegraphics[width=.95\linewidth,height=.47\textheight,keepaspectratio]{acceles/Architecture_Overview_Original.pdf}
+\caption{AccelES 整体架构}
+\label{fig:acc-arch}
+\end{figure}
+
+粗筛结束后，各 Q-core 将候选行索引及近似得分写入片上查找表（Look-Up Table，LUT）。各 Reader 根据候选行索引查询 Random-CSR 行元数据，并行读取对应通道中的 FP32 数据包。仲裁器（Arbiter）将 32 路数据流汇聚至共享 F-core，由 F-core 计算候选向量的 FP32 内积。第\ref{sec:acc-reader}节介绍候选向量的读取与仲裁机制，第\ref{sec:acc-fcore}节介绍共享 F-core 的计算流水线。
+
+上述异构架构充分利用了两个阶段在计算规模上的差异。粗筛阶段需要并行处理整个低比特矩阵，而精排阶段每个通道至多提供 16 个候选向量。为此，AccelES 将候选向量的并行读取与高精度计算解耦，在保留多通道并行访存能力的同时，通过共享 FP32 计算流水线避免浮点运算单元的重复部署，提高硬件资源利用率。
 
 
-\subsection{低精度并行计算核心}
-Q-core 包含解码器、元素乘法器、行归约器及局部候选更新单元，如图\ref{fig:acc-qcore}。解码器根据 Ultra-CSR 的行标志恢复坐标。直接顺序累加标志形成较长依赖链，因此采用树形前缀计算降低组合逻辑深度，使一个传输包内的多个非零元素能够并行进入后续流水。
-\thesisfig[0.72]{acceles/Q_Core.pdf}{Q-core 的低比特非零元素级流水线}{fig:acc-qcore}{%
-每周期30 个非零元素对应30 次查询向量读取。单个 URAM 的双读端口无法直接满足这一需求，系统将查询向量复制15 份，以片上容量换取足够读取端口。查询维度较低且重复访问较多，使这种复制具有可行性。复制的代价随核数和向量维度增长，因而不能直接推广到任意高维检索任务。
-}
+\subsection{低比特粗筛核心 Q-core}\label{sec:acc-qcore}
+如图\ref{fig:acc-qcore}所示，Q-core 由解码器、逐元素乘法器、聚合器和 Top-16 更新器组成。四个组件以流水线方式协同工作，从所属分区的 Ultra-CSR 数据流中筛选出近似内积得分最高的 16 个向量。
+
+\begin{figure}[htb]\centering
+\includegraphics[width=.62\linewidth,height=.45\textheight,keepaspectratio]{acceles/Q_Core.pdf}
+\caption{Q-core 的低比特非零元素级流水线}\label{fig:acc-qcore}
+\end{figure}
+
+\textbf{解码器}每周期并行解码一个 Ultra-CSR 数据包，提取 30 个非零元素的列索引 $y$ 和量化值 $\mathrm{val}$，并采用第\ref{sec:acc-ultracsr}节介绍的并行前缀计数方法，根据行切换标志恢复各元素的行索引 $x$。
+
+\textbf{逐元素乘法器}根据列索引 $y$ 从片上存储器中读取量化查询向量 $Q_q$ 的对应元素，并行计算 30 个乘积 $\mathrm{val}\times (Q_q)_y$。为满足每周期 30 次独立读取的需求，每个 Q-core 在片上存储 15 份相同的 $Q_q$，利用每个 URAM 块的两个读端口并行访问查询向量。对于 INT6 乘法，逐元素乘法器将三路乘法运算映射至一个 DSP，以减少相同并行度下的 DSP 用量。
 
 
-乘法结果按行归约。由于一行可能跨越多个传输包，归约器保存上一包末行的部分和，并依据新包边界判断是否继续累加。该设计避免以行长度决定单次任务粒度，使多行和长行都能在固定非零元素吞吐下处理。
+\textbf{聚合器}根据行索引 $x$ 对同一向量的乘积进行归约。由于单个 Ultra-CSR 数据包中的 30 个乘积可能分属多个向量，且向量边界动态变化，逐项累加最坏需要串行执行 29 次加法。为缩短组合逻辑的关键路径，聚合器利用同一向量非零元素连续存储的特性，采用分段并行前缀树完成包内归约。
 
-\subsection{高精度重算核心}
-F-core 由 Reader、仲裁、解码、FP32 乘法与归约路径共同组成。32 个 Reader 分别服务对应 HBM 通道，读取候选行后附加通道、包内偏移和结束标记，以保持跨通道合并后的数据归属。轮询仲裁将多条返回流组织为连续输入，同时避免长期忽略某一通道。
-\thesisfig[0.72]{acceles/F_Core.pdf}{F-core 的高精度候选重算结构}{fig:acc-fcore}{%
-F-core 每周期并行处理10 个 FP32 非零元素，为满足查询向量随机读取，使用5 份片上副本。归约器利用通道标记区分多个未完成行，并通过结束标志判断何时输出完整得分。
-}
+设位置 $t$ 的乘积与行索引分别为 $p_t$ 和 $x_t$，初始化 $s_t^{(0)}=p_t$。第 $h$ 级以 $d_h=2^{h-1}$ 为合并间距，各节点并行更新部分和
+\begin{equation}
+ s_t^{(h)}=
+ \begin{cases}
+ s_t^{(h-1)}+s_{t-d_h}^{(h-1)}, &
+ t\geq d_h\ \text{且}\ x_t=x_{t-d_h},\\[3pt]
+ s_t^{(h-1)}, & \text{其他情况}.
+ \end{cases}
+ \label{eq:acc-segmented-prefix}
+\end{equation}
+各节点仅合并行索引相同的部分和，以避免跨行累加。经过 $\lceil\log_2 30\rceil=5$ 级并行归约后，聚合器根据行切换标志提取各段末尾的前缀和，得到相应向量在当前数据包内的部分和。
+
+对于跨包存储的向量，聚合器通过寄存器暂存包末段的部分和。若下一数据包的首个行切换标志 $f_0=0$，则将暂存值与新数据包的首段部分和累加；否则，直接输出暂存得分。该机制将跨包累加限制在前缀树的输出端，使包内归约能够独立并行执行。
+
+为避免累加溢出，考虑到两个 INT6 操作数的乘积绝对值最大为 1024，对于包含 $n_i$ 个非零元素的向量，有符号累加位宽 $b_a$ 应满足
+\begin{equation}
+ 2^{b_a-1}-1\geq1024n_i.
+ \label{eq:acc-accumulator}
+\end{equation}
+因此，在 $n_i\leq1024$ 的条件下，采用 22 位有符号整数即可保证部分和与最终得分均不发生溢出。
 
 
-候选行的读取和包重组由 Reader 完成，如图\ref{fig:acc-reader}所示。该路径先按候选编号定位起始包，再利用包内偏移屏蔽首包中不属于目标行的元素，避免候选定位时的额外细粒度数据拷贝。
-\thesisfig[0.72]{acceles/Reader.pdf}{候选行读取、控制标记与数据包重组}{fig:acc-reader}{%
-这种组织使高精度路径的计算资源与候选规模相匹配。它同样引入行元数据访问、包边界处理和仲裁开销，这些开销与乘加成本共同构成两阶段计算的在线时间。
-}
+\textbf{Top-16 更新器。}
+为避免完整得分向量的片外访存与独立排序开销，AccelES 将 Top-K 筛选融合至 SpMV 计算流水线末端，采用基于片上 LUT 实现的堆结构动态维护局部 Top-16 候选集合。
+
+聚合器每周期最多产生 4 个完整的内积得分。为降低多路候选更新的硬件开销，更新器通过两路并行的 Top-1 筛选电路，分别确定新输入结果中的最大得分与当前候选集合中的最小得分。若前者大于后者，则原位替换对应的得分及向量索引。该设计将每周期的候选更新限制为至多一次，避免了多路写入冲突与频繁的数据搬移。
+
+由于候选更新与 SpMV 计算重叠执行，32 个 Q-core 完成矩阵遍历后即可汇总各自的局部 Top-16 结果，形成 512 个候选向量供精排使用。
+
+\subsection{候选向量读取与多通道仲裁}\label{sec:acc-reader}
+
+粗筛结束后，每个 Q-core 至多输出 16 个候选向量的索引。由于候选向量在各分区内的存储位置离散，且不同向量占用的数据包数量不一，若依次访问各个 HBM 伪通道，当前通道的访存延迟将阻塞其他通道的候选读取。为此，AccelES 为每个伪通道配置一个独立的 Reader，并通过轮询仲裁器将 32 路返回数据送入共享的 F-core。
+
+如图\ref{fig:acc-reader}所示，Reader 根据本分区的候选索引 $i$ 查询 Random-CSR 行元数据 $rowPtr_i$，得到起始数据包编号 $start_i$ 和数据包数量 $length_i$，随后连续读取式\eqref{eq:acc-randomcsr-range}给出的数据包区间。由于首包和末包可能同时包含相邻向量的非零元素，Reader 在重组数据包时保留行切换标志，并附加候选索引与控制标记，供 F-core 识别有效元素及其所属向量。
+
+\begin{figure}[!htb]\centering
+\includegraphics[width=.59\linewidth,height=.37\textheight,keepaspectratio]{acceles/Reader.pdf}
+\caption{Reader 对候选向量的寻址、读取与数据包重组}\label{fig:acc-reader}
+\end{figure}
+
+图\ref{fig:acc-reader}中的控制标记包含三个字段。5 位通道号（$\mathrm{channel}$）标识数据包的来源，4 位包内偏移（$\mathrm{offset}$）指示目标向量在首包中的起始位置，1 位结束标志（$\mathrm{end}$）标识当前包是否为该向量的末包。其中，行切换标志用于定位包内的向量边界，结束标志用于判定跨包累加何时结束。
+
+\textbf{轮询仲裁器。}各 Reader 独立发起访存请求，数据包的返回时间随通道而异。仲裁器以数据包为单位，轮流从有数据可供读取的通道中选取一路送入 F-core。同一通道内的数据包保持原有次序，不同通道的数据包则可交错进入计算流水线。因此，即使某一通道尚未返回当前向量的后续数据包，F-core 仍可处理其他通道已就绪的数据。
+
+\subsection{共享 FP32 精排核心 F-core}\label{sec:acc-fcore}
+
+F-core 利用原始 FP32 数据重新计算候选向量与查询向量的内积。每个 Q-core 顺序处理一个分区的数据，F-core 则接收来自 32 个分区的交错数据流。同一候选向量的相邻数据包可能被其他通道的数据包隔开，因此 F-core 在共享浮点运算单元的同时，需要为各通道独立保存尚未完成的内积部分和。
+
+如图\ref{fig:acc-fcore}所示，F-core 由解码器、逐元素乘法器和聚合器组成。数据包中的数值和列索引用于计算内积，通道号与结束标志则控制部分和的读取、更新与输出。
+
+\begin{figure}[!htb]\centering
+\includegraphics[width=.62\linewidth,height=.45\textheight,keepaspectratio]{acceles/F_Core.pdf}
+\caption{共享 F-core 的 FP32 计算流水线与分通道累加机制}\label{fig:acc-fcore}
+\end{figure}
+
+\textbf{解码器}根据包内偏移跳过首包中位于目标向量之前的元素，并依据行切换标志屏蔽末包中属于下一向量的元素。当候选向量完全位于一个数据包内时，两项条件同时生效。解码器将有效元素的列索引和 FP32 数值送入逐元素乘法器，候选索引与控制标记随数据沿流水线传递。
+
+\textbf{逐元素乘法器}根据列索引 $j$ 读取原始查询向量中的元素 $q_j$，并行计算各有效位置的乘积 $A_{ij}q_j$。为匹配每包 11 个非零元素的输入带宽，F-core 在 URAM 中存储 6 份相同的 FP32 查询向量，每份提供两个读端口。各通道处理的是同一次查询的不同候选向量，因而可以共用这组查询向量存储和 11 路 FP32 乘法器。
+
+\textbf{聚合器}采用与第\ref{sec:acc-qcore}节中 Q-core 类似的包内归约和跨包累加机制。为处理交错到达的数据包，F-core 按通道独立维护部分和，并根据结束标志输出完整得分。
+
+F-core 为候选集 $\mathcal C$ 中的每个向量输出索引 $i$ 及其 FP32 得分 $y_i$。系统从至多 512 个候选向量中选取得分最高的 $K$ 个向量，返回对应的实体标识及得分。
+
+\section{实验评估与分析}\label{sec:acc-evaluation}
+
+第\ref{sec:acc-motivation}节指出，Top-K SpMV 的性能受限于片外存储带宽。针对向量级精度冗余和非零元素级冗余，本节首先考察低比特粗筛与 ReSparse 剪枝能否在减少计算量的同时保留真实 Top-K 向量，随后通过跨平台性能比较、片外访存量分析和多核扩展性实验，评估数据传输量的减少能否转化为查询时延的下降，最后分析两阶段计算的硬件资源开销与能效。
+
+\subsection{实验环境与评估方法}\label{sec:acc-eval-setup}
+
+\textbf{实验平台与对比方案。}
+表\ref{tab:acc-platform}列出了各实验平台及其硬件配置。单核 CPU 基于 Intel MKL 执行 FP32 SpMV，并通过堆排序选取真实 Top-K 向量\cite{wang2014intel}，为检索准确性评估与跨平台性能比较分别提供真实结果和时延基准。为验证分区多核近似策略在通用处理器上的有效性，进一步在 32 核 CPU 上实现该策略，将各分区的计算任务分配至独立线程，并将各线程绑定至不同的物理核心。H100 GPU 采用 cuSPARSE 执行 FP32 或 INT8 SpMV，并调用 Thrust 并行排序库完成 Top-K 筛选\cite{cusparse_2010}。此外，为评估 ReSparse 剪枝算法的跨平台性能收益，分别测量多核 CPU 与 GPU 在启用剪枝前后的查询时延。
+
+\begin{table}[!htb]\centering
+\caption{实验平台与实现方式}\label{tab:acc-platform}
+\begin{tabularx}{\textwidth}{l>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X}\toprule
+平台&处理器及计算单元&存储系统&软件或开发工具\\\midrule
+CPU&Intel Xeon，32 核，2.6 GHz&96 MB 缓存，256 GB DDR4，238 GB/s&MKL SpMV，堆排序\\
+GPU&H100 PCIe，14592 核，1.75 GHz&50 MB 缓存，80 GB HBM2e，2 TB/s&cuSPARSE SpMV，Thrust 并行排序\\
+FPGA&Alveo U280，32 个 Q-core，1 个 F-core&32 个 HBM 伪通道，960 块 URAM&Vitis HLS 2023.2\\\bottomrule
+\end{tabularx}
+\end{table}
+
+FPGA 实验选取 Parravicini 等人提出的多核 Top-K SpMV 加速器作为性能基线\cite{scaling_2021}，该加速器与 AccelES 均部署于 Xilinx Alveo U280 平台。
+
+针对下游应用对相似度得分精度的不同需求，AccelES 提供两种执行配置。对于推荐系统的候选召回及采用重排序机制的 RAG 系统\cite{covington2016youtube,yu2024rankrag}，AccelES-INT6 仅执行低比特粗筛，以提高检索吞吐率。对于直接依据相似度得分确定排序或文档权重的检索与 RAG 系统\cite{karpukhin2020dense,lewis2020retrieval}，AccelES-FP32 进一步执行高精度重计算，返回 Top-K 结果及其 FP32 得分。实验分别评估两种配置的加速效果及精排引入的额外开销。
+
+按照第\ref{sec:acc-overview}节的流程，主机端使用 Python 实现 ReSparse 剪枝与 INT6 量化，使用 C++ 和 OpenCL 完成格式转换与数据装载。以 Sp.GloVe 为例，一次离线预处理耗时 203 s。此后，多次查询可复用驻留在 HBM 中的 INT6 粗筛矩阵和 FP32 原始矩阵。下文报告的查询时延仅包含在线计算与访存开销。
+
+\textbf{实验数据集。}
+实验采用 Faruqui 等人提出的稀疏编码方法\cite{sparse_2015}，将五组真实语料的稠密嵌入向量\cite{baidu_encyclopedia_2018,cc_zh_2018,crawl_2018,glove_2014}转换为稀疏向量。该方法通过学习过完备字典，利用少量基向量的线性组合近似重构原始稠密向量，并通过 $\ell_1$ 正则化促进组合系数的稀疏性，从而获得高维稀疏嵌入表示。
+
+如表\ref{tab:acc-data}所示，五组真实向量数据库的规模覆盖 40 万至 200 万个向量，维度为 500 或 900，矩阵密度介于 $2.12\%$ 至 $30.87\%$ 之间。其中，Sp.CC\_zh 与 Sp.Crawl 的矩阵规模基本相同，但非零元素数量相差约 14.6 倍。Sp.Baidu 与 Sp.GloVe 的矩阵密度均约为 $14\%$，但向量数量与维度存在差异。Sp.GloVe 与 Sp.Wiki News 的非零元素数量则较为接近，而向量数量相差 2.5 倍。上述数据集在矩阵规模、密度及非零元素数量上具有较好的多样性，可用于综合评估各因素对查询性能的影响。
 
 
-\subsection{Top-K 排序与结果更新机制}
-Q-core 在流式得分产生时维护小规模候选集合。新得分只需与当前候选边界比较，若优于边界则替换相应项，避免将全部得分写回外存后再排序。候选集合较小时，比较和更新逻辑可以用 LUT 实现，并与乘加归约流水重叠。
-
-局部候选维护降低集中排序的规模，但也引入局部截断误差。系统最终汇总32 个局部 Top-16，其512 个条目构成候选并集，并不保证恰为全局 Top-512。提高局部容量可以降低这类误差，却会增大关键路径和资源消耗。因此，局部候选数既是质量参数，也是微架构参数，需要与目标 $K$ 和候选分布共同选择。
-
-\section{实验评估与分析}
-\subsection{实验环境与评估方法}
-本章采用 AccelES 的32 核配置开展实验评估，结果与已发表研究及配套材料一致\cite{jqzhai2025AccelES}。FPGA 采用 Alveo U280，使用 Vitis HLS 2023.2 实现；CPU 比较使用 Intel Xeon 平台及 MKL、堆选择，GPU 比较使用 H100 PCIe 80 GB 及 cuSPARSE、Thrust。实验同时将量化、ReSparse 和多核近似策略应用于相应 CPU/GPU 配置，以分析算法本身的作用。实验分别比较近似输出与 FP32 重算配置，并通过消融分析区分算法简化和硬件执行的贡献。
-
-\begin{table}[htbp]\centering
-\caption{AccelES 使用的真实语料派生稀疏矩阵}\label{tab:acc-data}
+\begin{table}[!htb]\centering
+\caption{基于真实语料构建的稀疏向量数据库}\label{tab:acc-data}
 \begin{tabular}{lrrrr}\toprule
-数据集&行数&列数&非零元素数&密度\\\midrule
-Sp.Baidu&640000&900&$8.03\times10^7$&14.02\%\\
-Sp.CC\_zh&2000000&900&$3.82\times10^7$&2.12\%\\
-Sp.Crawl&2000000&900&$5.56\times10^8$&30.87\%\\
-Sp.GloVe&400000&500&$2.77\times10^7$&13.83\%\\
-Sp.Wiki News&1000000&900&$2.74\times10^7$&3.04\%\\\bottomrule
+数据集&向量数（万）&维度&非零元素数&密度\\\midrule
+Sp.Baidu&约 64&900&$8.03\times10^7$&14.02\%\\
+Sp.CC\_zh&200&900&$3.82\times10^7$&2.12\%\\
+Sp.Crawl&200&900&$5.56\times10^8$&30.87\%\\
+Sp.GloVe&40&500&$2.77\times10^7$&13.83\%\\
+Sp.Wiki News&100&900&$2.74\times10^7$&3.04\%\\\bottomrule
 \end{tabular}
 \end{table}
 
-表\ref{tab:acc-data}列出五个真实语料派生数据集，来源包括 GloVe、中文词向量及 Crawl 等\cite{glove_2014,baidu_encyclopedia_2018,cc_zh_2018,crawl_2018}，稀疏化参考已有方法\cite{sparse_2015}。此外，实验构造六个人工矩阵，覆盖500 万、1000 万和1500 万行，列数为512 至1024，行非零分布采用均匀或 Gamma 分布。全部11 个矩阵的密度范围为1.88\%至30.87\%。
+为进一步评估 AccelES 在大规模稀疏向量数据库上的性能及其对非零元素分布的适应性，实验构建了六组人工数据集，如表\ref{tab:acc-synthetic}所示。数据集规模分别为 500 万、1000 万和 1500 万个向量，对应维度分别为 1024、768 和 512，矩阵密度介于 $1.88\%$ 至 $7.50\%$ 之间，最大非零元素数量达到 $5.76\times10^8$。对于每种矩阵规模，分别采用均匀分布与 Gamma 分布（形状参数为 3，尺度参数为 $4/3$）模拟各向量的非零元素数量分布。同一规模下的两组数据具有相近的非零元素总数与矩阵密度，便于在整体计算量基本一致的条件下，考察行间非零元素分布差异对候选保持率的影响。
 
-精度实验对每个矩阵使用100 个查询向量，比较 $K=1$ 至100 时真实 Top-K 落入粗筛候选的比例。原文将该指标记作 Precision@K，本章依其集合定义称为候选保持率，以区分大小为512 的预筛集合和最终大小为 $K$ 的输出。离线预处理包括量化、剪枝、格式转换与装载，在线查询评估不重复计入这一成本；Sp.GloVe 的预处理时间为203 s。
+\begin{table}[!htb]\centering
+\caption{人工数据集的矩阵规模与非零元素分布}
+\label{tab:acc-synthetic}
+\begin{tabular}{lrrrr}\toprule
+非零元素数分布&向量数（万）&维度&非零元素数&密度\\\midrule
+均匀&500&1024&$9.90\times10^7$&1.93\%\\
+均匀&1000&768&$3.89\times10^8$&5.07\%\\
+均匀&1500&512&$5.76\times10^8$&7.50\%\\
+Gamma&500&1024&$9.60\times10^7$&1.88\%\\
+Gamma&1000&768&$3.82\times10^8$&4.98\%\\
+Gamma&1500&512&$5.64\times10^8$&7.34\%\\\bottomrule
+\end{tabular}
+\end{table}
 
-\thesisfig[0.94]{acceles/Approximate_with_Top100_or_512.pdf}{低位宽与候选扩展对真实 Top-K 覆盖的影响}{fig:analysis-candidates}{%
-图\ref{fig:analysis-candidates}比较了不同位宽与候选规模的影响。直接以低比特 Top-100 作为输出可能产生明显偏差；将粗筛范围扩大到 Top-512 后，在所示数据和查询条件下能够显著改善真实 Top-100 的覆盖。4、5、6 位配置的对比还表明，位宽降低虽可减少传输量，却可能增大候选遗漏，因而需要联合选择位宽与候选预算\cite{jqzhai2025AccelES}。
-}
+候选保持率实验采用全部 11 组数据集，其余实验采用五组真实数据集及三组均匀分布的人工数据集（分别记为 5M、10M 和 15M）。
 
-\subsection{计算精度与性能评估}
-图\ref{fig:acc-precision}展示量化、分区候选维护和 ReSparse 对候选保持率的影响。真实语料实验中，多核近似带来的额外损失较小，加入 ReSparse 后 Precision@100 最高损失约0.87\%；在人工大规模数据上的最大损失约0.95\%。结果表明，所选参数能够在测试负载上保留大部分真实 Top-K，残余质量损失主要体现为粗筛候选遗漏。
-\thesisfig[1.00]{acceles/Ablation_Study_on_Precision_and_Density.pdf}{量化、分区候选维护及 ReSparse 的质量与密度消融}{fig:acc-precision}{%
-实验结果表明，真实语料平均密度由12.78\%经量化降至11.33\%，进一步经 ReSparse 降至8.22\%。元素删除改善带宽负担，同时使粗筛误差来源增加。两阶段重算将候选内得分计算恢复到 FP32，因而质量分析应同时关注粗筛覆盖和重算后输出，而非仅比较量化值的逐元素误差。
-}
+\textbf{评估指标。}
+实验取 $K\in\{1,8,16,32,50,75,100\}$。对每组数据随机生成 100 个查询向量，按式\eqref{eq:candidate-recall}计算各个 $K$ 下的平均候选保持率。
 
+查询加速比为基线与待测配置在相同负载上的在线查询时延之比。设查询时延为 $t$ 秒，按处理一个非零元素计一次操作，则非零元素处理吞吐率为 $z_{\mathrm{work}}/(10^9t)$ GOPS。FPGA FP32 基线与 AccelES 的 $z_{\mathrm{work}}$ 分别取原始矩阵与 INT6 粗筛矩阵的非零元素数。对 AccelES-FP32，$t$ 包含粗筛与精排时延。能效为吞吐率与板卡功耗之比，单位为 GOPS/W。
 
-图\ref{fig:acc-performance}汇总跨平台性能。采用 FP32 重算的完整配置相对所选 CPU、GPU 和 FPGA 基线分别取得153.3、2.5 和3.4 倍加速。其中，CPU 加速比反映所选处理器、软件实现与实验配置下的性能差异。
-\thesisfig[1.00]{acceles/speedup.pdf}{AccelES 跨平台性能与优化配置对比}{fig:acc-performance}{%
-非零元素级流水线使 FPGA 性能对行间密度差异相对不敏感，而 CPU 和 GPU 配置在不同数据密度下呈现不同吞吐。对较稠密数据，通用平台可能获得更好的并行利用率；剪枝虽减少元素数，也可能使其利用率下降。因此，计算量减少与运行时间下降之间并不存在固定比例关系。
-}
+\subsection{粗筛策略对候选保持率的影响}
+\label{sec:acc-eval-quality}
 
+第\ref{sec:acc-observation}节的初步实验表明，扩大候选集合能够有效缓解低比特量化引起的排名偏移。在此基础上，AccelES 进一步引入分区多核近似策略与 ReSparse 剪枝算法，以提高并行计算效率并削减非零元素级冗余。为量化上述三种近似策略对候选筛选准确性的影响，本节在全部 11 组数据集上开展消融实验，将候选集合规模固定为 $L=512$，依次比较以下三种配置。
 
-\subsection{关键技术消融分析}
-实验结果表明，量化与 ReSparse 应用于 GPU 配置后，平均性能增益约24\%；CPU 多核配置在结合近似策略后同样获得改进。这说明近似算法本身具有跨平台价值，同时也说明完整加速比包含算法和硬件共同作用。对个别数据，进一步稀疏化降低通用处理器效率，反映出执行粒度与负载之间的匹配要求。
+\textbf{INT6 量化。}
+对原始稀疏矩阵与查询向量执行 INT6 量化，根据近似内积得分在全库范围内选取 Top-512 候选向量，评估低比特量化对候选保持率的影响。
 
-\thesisfig[0.62]{acceles/scalability.pdf}{AccelES-INT6 在不同计算核数下的扩展性}{fig:acc-scaling}{%
-图\ref{fig:acc-scaling}给出1 至32 核扩展性。随着独立 HBM 通道和计算核增加，系统在所测范围内取得近线性扩展，支持将数据分区与通道绑定的设计。进一步扩展时，跨通道共享资源、候选汇总及高精度路径将成为潜在限制。
-}
+\textbf{INT6 量化与分区多核近似。}
+在 INT6 量化的基础上，将全局 Top-512 筛选替换为第\ref{sec:acc-candidate-selection}节提出的分区多核近似策略，由 32 个计算核分别选取局部 Top-16 候选向量，评估分区候选筛选引入的精度损失。
+
+\textbf{INT6 量化、分区多核近似与 ReSparse 剪枝。}
+进一步引入第\ref{sec:acc-resparse}节提出的 ReSparse 算法，在量化前对原始稀疏矩阵执行非零元素剪枝，随后进行 INT6 量化与分区候选筛选。该配置对应 AccelES 的完整粗筛策略。
 
 
-\thesisfig[0.67]{acceles/memAccess.pdf}{低比特分层计算的数据访问量变化}{fig:acc-memory}{%
-图\ref{fig:acc-memory}给出八个矩阵上的访存分析，实验测得平均访问量减少73.5\%。该收益来自低位宽打包、元素剪枝和高精度访问范围缩小的组合，而非单独某一种格式。在真实部署中，还应联合计算原始 FP32 副本、低比特副本及行元数据的静态占用，避免只报告在线流量而忽略容量成本。
-}
+\begin{figure}[!htb]\centering
+\includegraphics[width=\linewidth]{acceles/quality-corpora.pdf}
+\caption{不同粗筛策略对真实数据集候选保持率与矩阵密度的影响}
+\label{fig:acc-precision}
+\end{figure}
+
+图\ref{fig:acc-precision}（a）至（e）展示了五组真实数据集上不同粗筛配置的候选保持率随 $K$ 的变化情况。仅采用 INT6 量化时，各数据集的候选保持率均接近 $100\%$，表明扩大候选集合能够有效缓解量化误差对候选筛选的影响。
+
+引入分区多核近似策略后，候选保持率随 $K$ 的增大略有下降，在 $K=100$ 时仍保持在 $99.8\%$ 左右或以上。这与第\ref{sec:acc-candidate-selection}节的理论分析一致。随着 $K$ 增大，更多全局排名相对靠后的向量被纳入真实 Top-K 集合，其在所属分区内面临的候选竞争更加激烈，因局部候选容量限制而被淘汰的概率也随之增加。得益于随机行重排与候选集合扩展机制，分区多核近似策略引入的额外精度损失较小。
+
+进一步启用 ReSparse 后，部分非零元素的移除会改变向量的近似内积得分及其相对排名，使候选保持率进一步下降。在 $K=100$ 时，Sp.CC\_zh 的候选保持率降幅最大，较 $100\%$ 下降约 0.87 个百分点。即使同时采用三种近似策略，五组真实数据集的平均候选保持率仍均高于 $99\%$，表明 AccelES 能够在削减冗余计算与数据访问的同时维持较高的候选筛选准确性。
 
 
-\subsection{硬件资源与性能开销分析}
-\begin{table}[htbp]\centering
-\caption{AccelES 资源占用、功耗与能效比较}\label{tab:acc-resource}
+图\ref{fig:acc-precision}（f）进一步比较了五组真实数据集在量化与剪枝前后的矩阵密度。仅采用 INT6 量化时，部分小幅值非零元素因舍入而归零，使平均矩阵密度由 $12.78\%$ 降至 $11.33\%$。结合 ReSparse 剪枝后，平均矩阵密度进一步降至 $8.22\%$。相较于原始矩阵，五组真实数据集的非零元素削减比例介于 $20.3\%$ 至 $42.9\%$ 之间，平均达到 $31.0\%$。其中，Sp.Baidu 的非零元素削减比例最高，矩阵密度由 $14.02\%$ 降至 $8.01\%$。对于密度最高的 Sp.Crawl，矩阵密度由 $30.87\%$ 降至 $19.93\%$，非零元素数量减少约 $1.97\times10^8$ 个。结合候选保持率的实验结果可知，稀疏嵌入向量内部仍存在大量对最终候选筛选贡献有限的非零元素。ReSparse 能够在保持较高候选保持率的前提下，进一步消除低比特量化后仍然存在的非零元素级冗余。
+
+\begin{figure}[!htb]\centering
+\includegraphics[width=\linewidth]{acceles/quality-synthetic.pdf}
+\caption{不同矩阵规模与非零元素分布下三种粗筛配置的候选保持率}
+\label{fig:acc-quality-synthetic}
+\end{figure}
+
+
+为进一步考察粗筛策略对大规模稀疏矩阵及不同行间非零元素分布的适应性，图\ref{fig:acc-quality-synthetic}展示了六组人工数据集的消融实验结果。当数据库规模由 500 万行扩大至 1500 万行时，仅采用 INT6 量化的候选保持率始终接近 $100\%$。启用全部三种近似策略后，各数据集的平均候选保持率仍均高于 $99\%$，且未随数据库规模的扩大出现明显下降，表明上述粗筛策略能够有效适应千万级稀疏向量数据库。
+
+进一步比较相同矩阵规模下的两种非零元素分布可以发现，行间非零元素分布也会影响候选筛选的准确性。以包含 500 万个向量的两组人工数据集为例，在 $K=100$ 时，均匀分布与 Gamma 分布下的完整粗筛策略分别取得约 $99.35\%$ 和 $99.05\%$ 的候选保持率。其中，Gamma 分布下的候选保持率较 $100\%$ 下降约 0.95 个百分点，为六组人工数据集中的最大降幅。这表明，即使矩阵规模与非零元素总数相近，行间非零元素分布的差异仍会影响近似计算及分区候选筛选的准确性。
+
+综上，在覆盖 40 万至 1500 万个向量的全部 11 组数据集上，AccelES 在 $K\leq100$ 时均能维持 $99\%$ 以上的平均候选保持率。实验结果验证了低比特量化、分区多核近似与 ReSparse 剪枝协同应用的有效性，为后续降低计算与访存开销提供了精度保障。
+
+
+\subsection{跨平台端到端查询性能}
+\label{sec:acc-eval-speedup}
+
+图\ref{fig:acc-speedup}对比了 CPU、GPU 和 FPGA 在八组数据集上执行 Top-K SpMV 的端到端查询性能，并通过消融实验评估 ReSparse 的加速效果。图中以单核 CPU 为性能基准，各组下方的红色数值表示基准查询时延。不同深度的蓝色柱段表示各实现未启用 ReSparse 时的加速比，橙色柱段表示启用 ReSparse 后加速比的变化量。
+
+\begin{figure}[!htb]\centering
+\includegraphics[width=\linewidth]{acceles/speedup.pdf}
+\caption{不同计算平台上 Top-K SpMV 的端到端查询加速比及 ReSparse 消融实验结果}
+\label{fig:acc-speedup}
+\end{figure}
+
+\textbf{通用处理器上的算法加速效果。}
+结合分区多核近似策略与 ReSparse 剪枝后，32 核 CPU 相对于单核 CPU 取得了 $14.28\times$ 的平均加速比，其中 ReSparse 对加速比的平均贡献为 $1.98$。然而，剪枝带来的计算量削减并不总能转化为查询性能的提升。例如，在 5M 数据集上，启用 ReSparse 后，32 核 CPU 的加速比反而下降了 $3.31$。这是由于剪枝进一步降低了矩阵密度，使 CPU 的非零元素处理效率下降，抵消了计算量削减带来的收益。在 H100 GPU 上，结合 INT8 量化与 ReSparse 后，查询性能较 FP32 实现平均提升了 $24\%$。上述结果验证了所提近似计算策略在通用处理器上的有效性，同时也表明其实际收益受到硬件稀疏计算效率的制约。
+
+\textbf{低比特粗筛的加速效果。}
+相较于同样启用 ReSparse 的 32 核 CPU 和 H100 INT8 实现，AccelES-INT6 分别取得了 $11.7\times$ 和 $2.25\times$ 的平均加速比。与同一 FPGA 平台上的 FP32 基线相比，AccelES-INT6 的计算吞吐率达到其 $2.55$ 倍，端到端查询加速比则达到 $3.6\times$。这一差异体现了算法与硬件协同优化的收益。一方面，Ultra-CSR 的紧凑编码与 Q-core 的非零元素级并行架构提高了单位时间内能够传输和处理的非零元素数量。另一方面，ReSparse 剪枝与量化归零进一步减少了单次查询需要处理的非零元素总数。两者共同作用，使端到端查询加速比超过了计算吞吐率的提升幅度。
+
+\textbf{FP32 精排的额外开销。}
+对于需要高精度相似度得分的应用，AccelES-FP32 在低比特粗筛的基础上，对至多 512 个候选向量执行 FP32 内积重计算。相较于单核 CPU、H100 FP32 和 FPGA FP32 基线，AccelES-FP32 分别取得了 $153.3\times$、$2.5\times$ 和 $3.4\times$ 的加速比。以 FPGA FP32 实现为基线，引入精排后，端到端查询加速比仅由 $3.6\times$ 降至 $3.4\times$。这表明，将高精度数据访问与计算限制在少量候选向量内，能够以较小的额外开销获得高精度相似度得分，同时保留低比特粗筛带来的大部分性能收益。
+
+\textbf{矩阵密度对查询性能的影响。}
+以向量数量和维度基本相同的 Sp.CC\_zh 与 Sp.Crawl 为例，两者的矩阵密度分别为 $2.12\%$ 和 $30.87\%$。尽管 Sp.Crawl 的非零元素数量约为 Sp.CC\_zh 的 $14.6$ 倍，单核 CPU 的查询时延却仅由 $79$~ms 增至 $342$~ms。由此可见，CPU 在密度较高的 Sp.Crawl 上具有更高的非零元素处理吞吐率。H100 GPU 同样呈现出这一趋势，表明通用处理器的稀疏计算效率对矩阵密度较为敏感。
+相比之下，AccelES 以非零元素为粒度组织数据传输与并行计算。如第\ref{sec:acc-qcore}节所述，每个 Q-core 每周期可并行处理 30 个非零元素。矩阵密度的变化主要影响单个数据包所包含的向量数量，而对包内非零元素的计算并行度影响较小。因此，AccelES 能够在不同矩阵密度下维持相对稳定的计算吞吐率，在稀疏度较高的向量数据库上表现出更显著的加速优势。
+
+
+
+\subsection{非零元素剪枝与片外访存量分析}
+\label{sec:acc-eval-memory}
+
+根据第\ref{sec:acc-storage-analysis}节的理论分析，AccelES 主要通过减少参与计算的非零元素数量和降低单个非零元素的传输开销来削减片外访存量。本节分别评估 ReSparse 剪枝与稀疏存储格式的压缩效果，并进一步分析两者协同优化带来的端到端访存收益。
+
+
+表\ref{tab:acc-resparse-data}列出了八组数据集在 ReSparse 剪枝前后的非零元素数量及对应的剪枝率。在相同的候选保持率约束下，ReSparse 能够根据各数据集的特征自适应确定非零元素保留比例，取得 $20.1\%$ 至 $42.9\%$ 的剪枝率。其中，Sp.Baidu 的剪枝率最高，非零元素数量由 $8.03\times10^7$ 减少至 $4.58\times10^7$。即使对于原始矩阵密度仅为 $2.12\%$ 的 Sp.CC\_zh，ReSparse 仍能进一步剪除 $22.1\%$ 的非零元素，表明高稀疏度向量数据库中依然存在可观的非零元素级冗余。
+
+\begin{table}[!htb]\centering
+\caption{不同数据集在 ReSparse 剪枝前后的非零元素数量及剪枝率}
+\label{tab:acc-resparse-data}
 \begin{tabular}{lrrr}\toprule
-指标&FP32 FPGA 基线&AccelES-INT6&AccelES-FP32\\\midrule
-LUT 使用率&46\%&44\%&50\%\\
-FF 使用率&39\%&38\%&43\%\\
-DSP 使用率&18\%&13\%&14\%\\
-BRAM 使用率&28\%&17\%&18\%\\
-URAM 使用率&46\%&63\%&65\%\\
-频率（MHz）&203&210&200\\
-功耗（W）&54&55&58\\
-吞吐（GOPS）&33.78&86.43&81.16\\
-能效（GOPS/W）&0.63&1.57&1.40\\\bottomrule
+数据集 & 原始非零元素数 & 剪枝后非零元素数 & 剪枝率 \\ \midrule
+5M & $9.90\times10^7$ & $7.91\times10^7$ & 20.1\% \\
+10M & $3.89\times10^8$ & $2.93\times10^8$ & 24.6\% \\
+15M & $5.76\times10^8$ & $4.41\times10^8$ & 23.4\% \\
+Sp.Baidu & $8.03\times10^7$ & $4.58\times10^7$ & 42.9\% \\
+Sp.CC\_zh & $3.82\times10^7$ & $2.97\times10^7$ & 22.1\% \\
+Sp.Crawl & $5.56\times10^8$ & $3.59\times10^8$ & 35.4\% \\
+Sp.GloVe & $2.77\times10^7$ & $1.82\times10^7$ & 34.4\% \\
+Sp.Wiki News & $2.74\times10^7$ & $2.18\times10^7$ & 20.3\% \\
+\bottomrule
 \end{tabular}
 \end{table}
 
-表\ref{tab:acc-resource}说明，低位宽降低 DSP 需求，但较高非零并行度需要更多查询副本与缓冲，因此 URAM 使用率上升。加入 F-core 后，LUT 和存储资源进一步增加，完整配置频率由 INT6 配置的210 MHz 降至200 MHz。该结果体现分层计算的真实代价：节省算术和传输开销的同时，需要为候选重算和数据路由付出资源。
+除 ReSparse 主动剪枝外，低比特量化也能够通过使部分小幅值非零元素归零，进一步提高矩阵的稀疏度。如图\ref{fig:acc-precision}所示，五组真实数据集的原始矩阵平均密度为 $12.78\%$，仅采用 INT6 量化时降至 $11.33\%$，结合 ReSparse 剪枝后进一步降至 $8.22\%$。
 
-本系统还有明确适用边界。其列索引和片上查询复制围绕不超过1024 维设计，扩大维度需要调整数据包和缓冲资源；固定局部 Top-16 不适合直接承担任意大的 $K$；数据库更新频繁时，离线格式转换与多副本维护成本不可忽略。此外，即使第一阶段采用低位宽，仍然读取完整候选矩阵，查询成本随数据库规模增长。这一剩余的计算范围冗余构成下一章的直接研究动机。
 
-\input{body/expansion/acceles_deep}
-\input{body/expansion/acceles_cases}
+相较于 COO 格式，采用 Ultra-CSR 存储 INT6 粗筛矩阵和采用 Random-CSR 存储 FP32 原始矩阵，编码存储开销分别平均降低了 $82.3\%$ 和 $56.3\%$。尽管 AccelES 需要在 HBM 中同时维护两种矩阵表示，但在线查询仅需完整读取压缩后的 INT6 粗筛矩阵，并按需访问少量候选向量的 FP32 原始数据，从而将存储格式的压缩优势转化为在线访存收益。
+
+\begin{figure}[!htb]\centering
+\includegraphics[width=.72\linewidth]{acceles/memAccess.pdf}
+\caption{AccelES 相对于 FPGA FP32 基线的片外访存量及其削减比例}
+\label{fig:acc-memory}
+\end{figure}
+
+
+图\ref{fig:acc-memory}以 FPGA FP32 基线的片外访存量为 $100\%$，浅色和深色柱段分别表示 AccelES 的实际访存量与节省的访存量占基线访存量的比例。实验结果表明，AccelES 在八组数据集上的片外访存量平均减少了 $73.5\%$。上述实验结果与式\eqref{eq:acc-memory-reduction}的理论分析一致。低比特量化与 Ultra-CSR 编码将单个 512 位数据包的非零元素容量由 11 个提高至 30 个，ReSparse 剪枝与量化归零则进一步减少了需要传输的非零元素数量。两者的访存收益具有乘性关系，使得 AccelES 即使计入精排阶段候选向量及其行元数据的随机访问开销，仍能显著降低端到端查询的片外访存量。
+
+
+
+\subsection{低比特粗筛的多核扩展性}\label{sec:acc-eval-scaling}
+
+为考察第\ref{sec:acc-hardware}节中 Q-core 与 HBM 伪通道一一对应的设计能否有效利用多通道带宽，实验将 AccelES-INT6 的 Q-core 数量从 1 个逐步增加至 32 个，并测量八组负载的非零元素处理吞吐率。
+
+\begin{figure}[H]\centering
+\includegraphics[width=.75\linewidth]{acceles/scalability.pdf}
+\caption{八组负载上 AccelES-INT6 的非零元素处理吞吐率随 Q-core 数量的变化}\label{fig:acc-scaling}
+\end{figure}
+
+如图\ref{fig:acc-scaling}所示，八组负载的粗筛吞吐率均随 Q-core 数量近线性增长。每个 Q-core 从独立的 HBM 伪通道读取 Ultra-CSR 数据，在本地完成内积计算与 Top-16 更新，无需跨通道汇总所有向量的得分。因此，增加 Q-core 数量时，可用带宽与计算并行度同步提高。
+
+\subsection{硬件资源占用与能效}
+\label{sec:acc-eval-resource}
+
+表\ref{tab:acc-resource}对比了 FPGA FP32 基线、AccelES-INT6 和 AccelES-FP32 在 Alveo U280 上的硬件资源占用、计算性能及能效，旨在评估低比特并行计算的资源利用效率及引入共享精排核心的额外开销。
+
+得益于低比特量化与 DSP 分段复用技术，AccelES-INT6 的单个 DSP 可并行执行三路 INT6 乘法，使 DSP 使用率由 FPGA FP32 基线的 $18\%$ 降至 $13\%$，计算吞吐率却由 $33.78$~GOPS 提升至 $86.43$~GOPS。与此同时，Ultra-CSR 提高了单个数据包的非零元素容量，对片上查询向量的并行读取能力提出了更高要求。如第\ref{sec:acc-qcore}节所述，每个 Q-core 在片上维护 15 份量化查询向量副本，以支持每周期 30 路并行读取，因此 URAM 使用率由 $46\%$ 增至 $63\%$。
+
+\begin{table}[H]\centering
+\caption{三种 FPGA 实现在 Alveo U280 上的硬件资源占用、计算性能及能效}
+\label{tab:acc-resource}
+\begin{tabular}{lrrr}\toprule
+指标 & FPGA FP32 基线 & AccelES-INT6 & AccelES-FP32 \\ \midrule
+LUT 使用率 & 46\% & 44\% & 50\% \\
+FF 使用率 & 39\% & 38\% & 43\% \\
+DSP 使用率 & 18\% & 13\% & 14\% \\
+BRAM 使用率 & 28\% & 17\% & 18\% \\
+URAM 使用率 & 46\% & 63\% & 65\% \\
+工作频率（MHz） & 203 & 210 & 200 \\
+功耗（W） & 54 & 55 & 58 \\
+计算吞吐率（GOPS） & 33.78 & 86.43 & 81.16 \\
+能效（GOPS/W） & 0.63 & 1.57 & 1.40 \\ \bottomrule
+\end{tabular}
+\end{table}
+
+在此基础上，AccelES-FP32 通过 32 路 Reader 并行读取候选向量，并通过仲裁器调度各通道的数据流，共享一个 F-core 完成高精度重计算。相较于 AccelES-INT6，引入精排路径后，LUT、DSP 和 URAM 使用率分别增加了 6、1 和 2 个百分点。其中，DSP 使用率仅为 $14\%$，仍低于 FPGA FP32 基线的 $18\%$，表明共享精排架构有效控制了高精度计算引入的额外算术资源开销。
+
+在能效方面，AccelES-INT6 的功耗仅比 FPGA FP32 基线增加 $1$~W，能效却由 $0.63$~GOPS/W 提升至 $1.57$~GOPS/W，达到基线的 $2.49$ 倍。引入 FP32 精排后，工作频率由 $210$~MHz 降至 $200$~MHz，功耗由 $55$~W 增至 $58$~W，计算吞吐率降至 $81.16$~GOPS。尽管额外的高精度访存与计算使能效有所下降，AccelES-FP32 仍达到 $1.40$~GOPS/W，为基线的 $2.22$ 倍。上述结果表明，低比特并行粗筛与共享高精度精排相结合的异构架构，能够在满足高精度得分需求的同时，显著提高硬件资源利用效率与计算能效。
+
+
 \section{本章小结}
-本章针对全量高精度 Top-K 计算的成本，提出由 INT6 粗筛和 FP32 重算组成的分层计算方法，通过 ReSparse 降低粗筛非零规模，并以 Ultra-CSR、Random-CSR 及异构 FPGA 核心匹配两阶段访问模式。已有实验验证了候选保持、性能、访存和硬件资源之间的权衡。该方法将高精度成本集中于少量候选，但粗筛阶段仍遍历整个低比特矩阵。下一章进一步利用数据结构缩减这一计算范围。
+
+本章针对 Top-K 稀疏相似度计算中的计算精度冗余，提出了低比特分层计算与协同加速方法，构建了异构多核加速器 AccelES。通过结合 INT6 量化、ReSparse 剪枝与分区多核近似策略，将全量高精度计算转化为低比特粗筛与少量候选向量的 FP32 精排，并针对两阶段的计算与访存特征，协同设计稀疏存储格式与异构多核架构。实验结果表明，AccelES 在 11 组数据集上的平均候选保持率均超过 $99\%$，相较于已有 FPGA 加速器平均减少了 $73.5\%$ 的片外访存量，相较于 FPGA、GPU 和单核 CPU 基线分别取得了 $3.4\times$、$2.5\times$ 和 $153.3\times$ 的加速比。尽管低比特分层计算有效削减了计算精度冗余，粗筛阶段仍需遍历整个向量数据库。下一章将从计算范围维度进一步挖掘稀疏矩阵计算中的冗余，研究召回率约束下的选择性计算与协同加速方法。

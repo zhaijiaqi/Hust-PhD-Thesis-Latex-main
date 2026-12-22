@@ -1,0 +1,7 @@
+\begin{tabular}{ccc}
+& \fbox{\shortstack{查询向量在片上复制5 份\\每份提供两个读端口}} & \\
+& $\downarrow$ & \\
+\fbox{\shortstack{解码\\通道号与行边界}} $\longrightarrow$ &
+\fbox{\shortstack{10 路 FP32 乘法\\按列号读查询分量}} &
+$\longrightarrow$ \fbox{\shortstack{行归约\\按通道保存部分和}}\\
+\end{tabular}

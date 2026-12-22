@@ -1,0 +1,19 @@
+\begingroup
+\small
+\setlength{\tabcolsep}{3pt}
+\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{c@{\quad}c@{\quad}c}
+\multicolumn{3}{c}{\textbf{离线准备：行重排、分区与格式构建}}\\[3pt]
+\fbox{\shortstack{原始稀疏矩阵 $A$\\共享行号映射}}
+& $\longrightarrow$ &
+\fbox{\shortstack{INT6 粗筛矩阵 $Q(\widehat A)$：Ultra-CSR\\FP32 原始矩阵 $A$：Random-CSR}}\\[7pt]
+\multicolumn{3}{c}{\textbf{在线查询：低比特粗筛 $\longrightarrow$ FP32 重算}}\\[3pt]
+\fbox{\shortstack{查询 $q$\\INT6 查询 $Q(q)$}}
+& $\longrightarrow$ &
+\fbox{\shortstack{32 个分区并行粗筛\\各分区保留16 个候选行号}}\\
+& & $\downarrow$\\
+\fbox{\shortstack{候选 FP32 得分\\最终 Top-$K$ 选择}}
+& $\longleftarrow$ &
+\fbox{\shortstack{按候选读取原始 FP32 行\\使用查询 $q$ 重算至多512 行}}\\
+\end{tabular}
+\endgroup
