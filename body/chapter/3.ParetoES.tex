@@ -1,240 +1,699 @@
 % !TeX root = ../../main.tex
-\chapter{面向计算范围冗余的结构感知选择性计算与协同加速方法}\label{chap:paretoes}
+\chapter{面向计算范围冗余的结构感知选择性计算与协同加速方法}
+\label{chap:paretoes}
+
+在大规模稀疏向量检索中，低比特分层计算能够有效削减计算精度冗余，但全量粗筛的访存与计算开销仍随向量数据库规模的增大而线性增长。事实上，稀疏向量在高维空间中具有一定的聚集性，与给定查询高度相关的向量往往集中于少数区域，遍历整个向量数据库因而存在计算范围冗余。利用这一结构特征，根据查询内容与目标召回率选择参与计算的矩阵区域，有望进一步缩减稀疏相似度计算的规模。为此，本章提出面向计算范围冗余的结构感知选择性计算与协同加速方法，构建稀疏向量检索加速系统 ParetoES。该系统通过方向感知聚类刻画稀疏向量的空间分布结构，依据查询向量与簇代表的相似度选择待计算的子矩阵，并结合非零元素剪枝，从簇级和非零元素级削减冗余计算与数据访问。针对选择性计算引入的不规则访存与多核负载不均衡问题，进一步设计自适应簇探测架构与层次化热点负载均衡方法，将计算范围的缩减转化为检索吞吐率的提升。
+
+本章其余内容安排如下。第\ref{sec:pe-motivation}节分析计算范围冗余及选择性计算面临的关键挑战。第\ref{sec:pe-overview}节介绍 ParetoES 的整体设计与执行流程。第\ref{sec:pe-method}节阐述基于聚类的多粒度剪枝与选择性计算方法。第\ref{sec:pe-balance}节介绍层次化负载均衡方法与稀疏数据布局。第\ref{sec:pe-architecture}节介绍支持选择性计算的 FPGA 加速架构。第\ref{sec:pe-evaluation}节从检索召回率、查询性能、负载均衡效果及硬件开销等方面展开实验评估。最后，第\ref{sec:pe-summary}节总结本章工作。
+
+% -----------------------------------------------------
+
 \section{研究动机}
-\subsection{全量候选扫描的计算冗余}
-第\ref{chap:acceles}章通过低比特粗筛和高精度重算降低每个候选的平均处理成本，但第一阶段依然访问全部矩阵行。数据库规模扩大后，即使每个记录已经较为紧凑，完整扫描仍占据主要时间。对于具有候选相关性结构的检索数据，查询结果往往集中于少量区域，遍历所有区域并非达到给定召回目标的必要条件。
+\label{sec:pe-motivation}
 
-全量扫描的另一个限制是缺少面向质量目标的灵活调节。当应用允许降低部分召回以改善延迟时，固定扫描范围仍付出近似不变的成本。若能将候选空间划分为可独立探测的簇，并依据查询选择相关簇，就可以将质量需求直接映射为实际访问量。
+本节首先分析稀疏向量检索中的计算范围冗余及优化目标，随后结合现有研究与 Pareto 效应阐述选择性计算的可行性，最后从聚类质量、多核负载均衡与硬件流水线设计三个方面分析关键挑战。
 
-\subsection{选择性计算的性能优化机会}
-ParetoES 在低比特稀疏执行基础上引入簇级选择性计算\cite{paretoes2026}。离线阶段构建与稀疏向量方向相符的索引，在线阶段先比较查询与簇代表，再对选中簇内的候选执行相似度计算。探测簇数 $n_{\mathrm{probe}}$ 控制计算预算，使系统能够在多个召回目标下工作。
+\subsection{问题背景}
+\label{sec:pe-redundancy}
 
-\thesisfig[0.80]{paretoes/recall-scannedVectors_with_resparse.pdf}{聚类策略下候选扫描比例与检索召回率的关系}{fig:analysis-regions}{%
-图\ref{fig:analysis-regions}展示不同聚类策略下扫描向量比例与 Recall@100 的关系。部分数据中，高相关区域贡献了较多正确候选；不同策略的曲线位置也存在差异，说明所需访问范围取决于数据分布、区域组织与召回目标。该图用于说明选择性计算的机会，具体性能仍需结合索引和硬件执行成本评价\cite{paretoes2026}。
-}
+在大规模信息检索与推荐系统中，稀疏向量检索通常承担多阶段处理流程中的候选召回任务。例如，推荐系统首先从海量物品中召回候选集合，再由排序模型结合用户行为与物品特征评估候选物品的相关性\cite{covington2016youtube}。类似地，采用重排序机制的检索增强生成系统通过初步检索获取候选文档，再利用重排序模型筛选与查询最相关的上下文信息\cite{yu2024rankrag}。由于后续处理阶段会对候选结果进行进一步筛选，初步检索具有一定的容错空间，应用可以根据下游任务的质量要求与响应时延预算，在检索召回率与查询性能之间进行权衡。
 
-本章以召回率--吞吐率曲线刻画质量与成本的权衡。在测量的配置集合中，若一个配置在召回率和吞吐率上均不低于另一个配置，且至少一项严格更优，则前者支配后者。非支配配置构成经验 Pareto 前沿，用于选择满足给定召回目标的高吞吐工作点。
+对于基于 Top-$K$ SpMV 的稀疏向量检索，数据库中的每个向量对应稀疏矩阵的一行。传统的全量计算方法首先计算所有矩阵行与查询向量的内积，再从中选取得分最高的 $K$ 个向量。随着数据库规模的扩大，最终返回的向量数量在整个数据库中的占比逐渐降低。例如，在包含 $1000$ 万个向量的数据库中执行一次 Top-100 检索，最终返回的向量仅占数据库总量的 $0.001\%$，但全量计算仍需完成 $1000$ 万次内积运算。
 
-\subsection{选择性计算引入的不规则执行问题}
-选择性执行改变了工作负载的组织方式。首先，通用聚类对稀疏向量的方向结构未必适配，簇代表与成员之间的偏差可能增加为达到目标召回必须扫描的范围。其次，簇大小和访问热度不同，使原本较规则的全量分区出现查询相关的负载偏斜。最后，在线簇筛选与候选排序引入额外比较逻辑，集中式排序电路可能占用过多资源并拉长关键路径。
-\thesisfig[1.00]{paretoes/problem_describe.pdf}{稀疏聚类与热点访问引入的选择性计算挑战}{fig:pareto-problem}{%
-图\ref{fig:pareto-problem}概括上述现象。为此，本章联合设计方向敏感聚类、硬件簇探测、局部排序与多核负载分配，将候选范围缩减转化为关键路径上的执行时间下降。
-}
+第\ref{chap:acceles}章提出的 AccelES 通过低比特量化、非零元素剪枝与分层计算，有效降低了全量高精度相似度计算的访存与计算开销。然而，其粗筛阶段仍需遍历全部矩阵行。即使将 Recall@100 的目标由 $100\%$ 降至 $90\%$，系统仍需读取整个低比特粗筛矩阵并执行相应的内积运算，难以利用召回率要求的放宽进一步提升查询性能。
+
+对于给定查询，若仅对部分矩阵行执行相似度计算即可满足目标召回率，则其余矩阵行对应的内积计算及数据访问构成\textbf{计算范围冗余}。削减这类冗余的关键在于，在读取数据库向量之前，以较低的计算开销识别与查询高度相关的矩阵区域，进而根据目标召回率确定实际参与计算的子矩阵规模。
+
+基于上述分析，本章研究召回率约束下的稀疏矩阵选择性计算问题。设 $\theta$ 表示系统的算法与硬件执行配置，$\Theta$ 为可选配置集合，$\overline{R}_K(\theta)$ 与 $\mathrm{QPS}(\theta)$ 分别表示配置 $\theta$ 下的平均检索召回率与查询吞吐率。给定目标召回率 $R_{\mathrm{target}}$，本章的优化目标为
+\begin{equation}
+ \max_{\theta\in\Theta}\ \mathrm{QPS}(\theta)
+ \quad\text{s.t.}\quad
+ \overline{R}_K(\theta)\geq R_{\mathrm{target}}.
+ \label{eq:pe-objective}
+\end{equation}
+其中，平均检索召回率依据式\eqref{eq:recall}在查询集合上计算，查询吞吐率以系统每秒完成的查询数量衡量。
+
+在召回率与吞吐率构成的二维性能空间中，若配置 $\theta_1$ 的两项指标均不低于配置 $\theta_2$，且至少一项严格优于后者，则称配置 $\theta_1$ 支配配置 $\theta_2$。所有非支配配置对应的工作点构成 Pareto 前沿（Pareto Frontier）。对于不同的目标召回率，沿 Pareto 前沿选取满足召回率约束且吞吐率最高的配置，即可确定相应的计算范围与执行策略。
 
 
-\section{结构感知选择性计算系统设计概述}
-ParetoES 包含离线索引构建、数据准备和在线检索。离线阶段执行 Spherical K-means++ Refine，生成候选簇及稀疏簇代表；随后量化、剪枝并按簇重排矩阵，结合代表查询构建热点统计，生成簇到计算核的映射。在线阶段由 ACPE 并行完成簇代表比较、目标簇定位、簇内相似度计算和候选输出。
-\thesisfig[1.00]{paretoes/SystemOverview.pdf}{ParetoES 离线构建与在线选择性检索流程}{fig:pareto-overview}{%
-图\ref{fig:pareto-overview}中，索引和执行共享簇粒度，使候选选择结果能够直接转化为 HBM 访问区间。簇代表与所属候选按计算核共同放置，减少跨核寻址。参数通过主机配置传递，运行时调整探测预算无需重新综合 FPGA。该设计适用于索引可在多次查询中复用的场景，频繁数据更新则需额外考虑重聚类和数据迁移。
-}
+\subsection{现有研究分析}
+\label{sec:pe-opportunity}
+
+现有大规模向量检索加速方法主要沿两条技术路线展开。一类通过优化数据表示与并行计算提高向量处理吞吐率，另一类通过构建检索索引缩减实际参与计算的向量规模。
+
+\textbf{（1）面向全量计算的加速方法}
+
+基于 SpMV 的稀疏向量检索通常采用 Intel MKL、cuSPARSE 等稀疏线性代数库完成相似度计算，再通过排序算法选取 Top-$K$ 结果\cite{wang2014intel,cusparse_2010}。针对通用处理器在稀疏计算中的访存与并行效率瓶颈，Parravicini 等人\cite{scaling_2021}通过 BS-CSR 数据格式与多核流水线设计提高 FPGA 的访存带宽利用率与计算吞吐率。第\ref{chap:acceles}章提出的 AccelES 则进一步利用低比特分层计算削减计算精度冗余。上述方法均以全量矩阵扫描为基础，难以根据查询特征动态缩减计算范围。
+
+\textbf{（2）基于索引的选择性计算方法}
+
+高维向量检索中普遍存在贡献高度集中的 Pareto 效应（Pareto Principle），又称二八法则\cite{newman2005power,dunford2014pareto}。已有研究表明，少量与查询高度相关的向量区域即可覆盖大部分真实高分向量\cite{li2020improving,bruch2024bridging,bruch2024efficient,wei2026taco}。利用这一特性，近似最近邻检索（Approximate Nearest Neighbor Search，ANNS）通过局部敏感哈希（Locality-Sensitive Hashing，LSH）\cite{datar2004locality}、分层可导航小世界图（Hierarchical Navigable Small World，HNSW）\cite{malkov2018efficient}及倒排文件索引（Inverted File Index，IVF）\cite{jegou2010product,johnson2019billion}等技术缩小候选搜索范围。
+
+其中，IVF 通过聚类（Clustering）将数据库划分为若干具有相似特征的向量集合，每个集合称为一个簇（Cluster），并以簇中心（Centroid）表征簇内向量的分布特征。查询时，系统根据查询向量与各簇中心的相似度，选取得分最高的若干个簇进行探测（Probing），仅对选中簇内的成员向量执行相似度计算。
+
+Li 等人\cite{li2020improving}发现，IVF 仅需探测至多 $1.2\%$ 的簇即可达到 $80\%$ 的检索准确率，而将准确率提高至 $95\%$--$100\%$ 时，所需探测的簇比例最高增至 $16.9\%$。在稀疏向量最大内积检索中，Bruch 等人\cite{bruch2024bridging}发现，采用球面聚类后，在多组数据集上仅需扫描不超过 $10\%$ 的向量即可获得超过 $80\%$ 的 Recall@10。其进一步提出的 Seismic\cite{bruch2024efficient}利用向量的几何相似性组织倒排列表，通过摘要向量实施块级剪枝，进一步验证了利用稀疏向量分布结构缩减计算范围的有效性。
 
 
-表\ref{tab:inheritance}明确本章与第二章的关系。INT6 和 Ultra-CSR 继续承担压缩与流式执行基础，ReSparse 按聚类检索需求进行调整。新增机制集中于候选簇选择、选择性执行和热点均衡，因此二者是从降低单位成本到缩减计算范围的技术递进。
-\begin{table}[htbp]\centering
-\caption{ParetoES 对 AccelES 技术基础的继承与拓展}\label{tab:inheritance}
-\begin{tabularx}{\textwidth}{p{3cm}XX}\toprule
-技术要素&AccelES&本章处理方式\\\midrule
-低比特数据&INT6 全量筛选&沿用低位宽，优化归一化与量化流程\\
-稀疏传输&Ultra-CSR 连续扫描&沿用编码，按簇组织与选择性读取\\
-非零剪枝&全量候选上的 ReSparse&与簇探测联合校准，调整统计阈值\\
-候选范围&全矩阵低比特扫描&新增方向敏感聚类与簇探测\\
-核心架构&Q-core 与 F-core 分层计算&新增 ACPE 及分布式微型排序\\
-核间分配&行分区与随机重排&新增基于热点统计的\hbalance{}\\\bottomrule
+从稀疏矩阵计算的角度来看，将同一簇内的向量连续存储，可以将簇级筛选转化为子矩阵选择。相比于图索引的逐节点访问，簇级访问具有更大的连续访存粒度，能够保留簇内顺序读取与非零元素级并行计算的优势，更适合基于 HBM 的多核流式计算架构。依据式\eqref{eq:candidate-recall}，选中簇内全部成员的候选保持率决定了最终检索召回率的上限。通过调节探测簇数（$n_{\mathrm{probe}}$），系统能够控制参与计算的子矩阵规模，为实现式\eqref{eq:pe-objective}所描述的优化目标提供了算法基础。然而，簇级选择使矩阵访存地址依赖于簇中心的在线计算结果，各核计算负载也随查询动态变化，对传统全量稀疏计算架构的访存调度与多核并行执行提出了新的挑战。
+
+
+\subsection{关键挑战}
+\label{sec:pe-challenges}
+
+将基于聚类的选择性计算应用于高维稀疏向量检索，主要面临稀疏向量聚类质量退化、簇访问热点引起的多核负载不均衡以及两阶段计算的硬件资源配置与流水线设计三方面挑战。
+
+\begin{figure}[!htb]\centering
+\includegraphics[width=\linewidth,height=.35\textheight,keepaspectratio]{paretoes/problem_describe.pdf}
+\caption{稀疏向量选择性计算面临的关键挑战。（a）稠密与稀疏向量的簇内紧密度及平均距离对比。（b）探测规模与检索召回率的关系。（c）簇访问热度及多核计算负载分布}
+\label{fig:pareto-problem}
+\end{figure}
+
+\textbf{（1）高维稀疏向量的聚类质量退化}
+
+传统 K-means 聚类以最小化簇内样本到簇中心的欧氏距离平方和为优化目标。对于高维稀疏向量，非零元素集中于少量特征维度，向量模长与非零维度的重叠程度共同影响欧氏距离。尤其是对于模长较小的稀疏向量，即使其非零元素分布在完全不同的维度上，二者仍可能具有较小的欧氏距离，导致聚类结果难以充分反映向量间的方向一致性。
+
+为分析稀疏性对聚类质量的影响，实验选取两组规模相同的稠密与稀疏向量数据库，二者均包含 $64$ 万个 $900$ 维向量，其中稀疏向量数据库的矩阵密度约为 $14\%$。如图\ref{fig:pareto-problem}（a）所示，尽管稀疏向量的平均簇内距离更小，其簇内紧密度较稠密向量降低了 $82.6\%$。图\ref{fig:pareto-problem}（b）进一步表明，在数据库规模与目标召回率相同的情况下，为达到 $80\%$ 的 Recall@100，稀疏向量检索所需探测的簇数达到稠密向量检索的 $1.83$ 倍。
+
+聚类质量的退化使真实高分向量分散于更多簇中，增加了满足目标召回率所需的计算量与访存量。因此，如何充分利用稀疏向量的方向特征，提高簇中心对成员向量的表征能力，是提升簇级剪枝收益的首要挑战。
+
+\textbf{（2）簇访问热点引起的多核负载不均衡}
+
+在全量稀疏相似度计算中，各计算核每次查询均需遍历所属矩阵分区，通过均衡分配非零元素即可使各核承担相近的计算负载。引入簇级选择性计算后，各核的实际负载还取决于所属簇被查询选中的频率。
+
+图\ref{fig:pareto-problem}（c）展示了 Sp.Baidu 数据库按照簇编号顺序分配至 32 个计算核后，在 $100$ 次查询中的簇访问热度及各核累计向量处理量。尽管各簇包含的向量数量相近，但受查询特征与向量空间分布的影响，各簇被选中的频率呈现显著的长尾分布。少量热点簇被频繁访问，而大量低频簇仅参与少数查询的计算。当多个热点簇集中分配至同一计算核时，核间计算负载将出现显著差异。实验中，负载最高与最低的计算核分别累计处理约 $166.1$ 万和 $35.8$ 万个向量，前者达到后者的 $4.6$ 倍。
+
+由于并行查询的完成时间受最慢计算核制约，负载较轻的计算核及其对应的 HBM 伪通道将出现空闲。因此，如何突破传统基于静态数据规模的负载均衡方式，结合簇访问热度与簇内计算量优化多核数据分配，是提高选择性计算并行效率的关键挑战。
+
+\textbf{（3）两阶段计算模式差异与硬件资源约束}
+
+基于聚类的选择性计算包括簇中心筛选与簇内向量计算两个阶段。第一阶段顺序读取全部簇中心，计算其与查询向量的内积，并选取得分最高的 $n_{\mathrm{probe}}$ 个候选簇。第二阶段根据候选簇索引随机定位相应的子矩阵，连续读取簇内成员向量并执行 Top-$K$ SpMV。与第一阶段固定的计算规模和连续的访存模式相比，第二阶段的访存地址、数据读取长度及计算规模均依赖于候选簇筛选结果。
+
+针对上述差异，采用异构架构分别部署两类计算核，需要重复配置解码器、乘法器、归约器、排序电路及查询向量缓存，增加 DSP、LUT 与片上存储资源开销。同时，两阶段之间的数据依赖使部分计算资源在单次查询过程中处于空闲状态。此外，探测簇数随目标召回率与数据库特征而变化，导致两阶段的计算负载比例发生变化，进一步增加了异构计算资源配置的难度。
+
+因此，如何利用两阶段在稀疏内积计算与候选筛选上的共性实现硬件资源复用，同时兼顾不同的访存模式与动态探测规模，是实现高吞吐选择性计算的关键挑战。
+
+
+% ---------------------------------------------------
+
+\section{ParetoES 整体设计}
+\label{sec:pe-overview}
+
+\subsection{设计思想与执行流程}
+\label{sec:pe-workflow}
+
+针对上述问题，本章提出结构感知选择性计算系统 ParetoES。其基本思想是利用稀疏向量的方向特征将矩阵划分为若干可独立访问的子矩阵，通过查询与簇代表的相似度确定在线计算范围，并依据簇访问热度安排子矩阵的存储位置。聚类形成的簇同时作为候选筛选、数据放置与访存调度的基本单位。
+
+\begin{figure}[!htb]\centering
+\includegraphics[width=\linewidth,height=.35\textheight,keepaspectratio]{paretoes/pe-workflow.pdf}
+\caption{ParetoES 的离线预处理与在线检索流程}\label{fig:pareto-overview}
+\end{figure}
+
+如图\ref{fig:pareto-overview}所示，离线阶段由 GPU 完成方向感知聚类及簇结构细化，生成稀疏簇代表和成员索引。CPU 按簇重排矩阵，对检索数据进行 INT6 量化，并采用改进的 ReSparse 算法剪除成员向量中的部分非零元素。随后，CPU 根据代表性查询的簇访问统计分配各核的计算任务，将簇代表与所属成员按 Ultra-CSR 格式编码，写入对应的 HBM 伪通道。重排过程中保留本地行号与原始向量标识的映射，供检索结果汇总时使用。
+
+在线阶段，CPU 将量化后的查询向量及探测参数发送至 FPGA。各计算核先顺序读取本地簇中心，根据内积得分选取待探测簇，再定位并读取这些簇对应的子矩阵。簇代表打分与簇内向量打分共用稀疏内积计算流水线。各核在计算过程中维护局部高分向量，CPU 汇总各核返回的候选结果。
+
+\begin{table}[!htb]
+\centering
+\caption{AccelES 与 ParetoES 的计算策略及硬件架构对比}
+\label{tab:inheritance}
+\small
+\renewcommand{\arraystretch}{1.2}
+\begin{tabularx}{\linewidth}{
+@{}l
+>{\hsize=\dimexpr\hsize-3em\relax\linewidth=\hsize}X
+>{\hsize=\dimexpr\hsize+3em\relax\linewidth=\hsize}X@{}}
+\toprule
+比较项目 & AccelES & ParetoES \\
+\midrule
+优化目标 & 削减计算精度冗余 & 削减计算范围冗余 \\
+计算策略 & 低比特粗筛与 FP32 精排 & 簇级筛选与簇内低比特计算 \\
+计算范围 & 全量矩阵行 & 查询相关的子矩阵 \\
+剪枝保护阈值 & 全部元素的平均幅值 & 非零元素的平均幅值 \\
+多核数据分配 & 随机重排与均匀分区 & 基于簇访问热度的层次化负载均衡 \\
+访存模式 & 顺序扫描与随机行访问 & 簇级随机访问与簇内顺序读取 \\
+计算架构 & 多核粗筛与共享精排 & 簇探测与簇内计算复用流水线 \\
+\bottomrule
 \end{tabularx}
 \end{table}
 
-\section{面向计算范围优化的候选选择方法}
-\subsection{稀疏数据的聚类特征分析}
-对于相似度检索，向量长度和方向可能承载不同含义。直接以欧氏距离聚类时，幅值差异可能主导划分，使方向相近但长度不同的向量分离。稀疏向量均值又可能在多个成员的非零支撑集上产生较密集的数值，从而增加簇代表计算成本，并与原始稀疏成员分布不一致。
-\thesisfig[0.85]{paretoes/kmeans_vs_spherical.pdf}{欧氏距离聚类与方向敏感聚类的示意对比}{fig:pareto-cluster}{%
-本章对向量进行范数归一化，按内积衡量方向相似性，并选取接近平均方向的实际稀疏成员作为簇代表。实际成员保留原始稀疏结构，可避免直接使用稠密均值带来的访问负担。图\ref{fig:pareto-cluster}是低维投影示意，其作用是解释几何差异；聚类有效性由图\ref{fig:analysis-regions}的召回曲线及本章后续实验验证。
-}
+如表\ref{tab:inheritance}所示，ParetoES 在继承 AccelES 低比特量化、非零元素剪枝与多核并行计算机制的基础上，进一步削减计算范围冗余。AccelES 通过全量低比特粗筛将高精度计算限制在少量候选向量内，而 ParetoES 利用稀疏向量的聚类结构，在读取簇内向量之前确定待访问的子矩阵。为适应选择性计算的访存与负载特征，ParetoES 以簇为基本存储与调度单位，根据簇访问热度实施层次化负载均衡，并通过自适应簇探测引擎实现簇探测与簇内计算的流水线复用。通过调节探测簇数，ParetoES 能够根据目标召回率灵活控制计算范围，进而降低访存与计算开销。
 
+\subsection{\textcolor{purple}{结构感知选择性计算示例(删除?)}}
+\label{sec:pe-example}
 
-\subsection{Spherical K-means++ Refine 聚类方法}
-令归一化向量为 $\bar x_i=x_i/\norm{x_i}_2$，当前代表集合为 $\mathcal{M}$。初始化使用方向距离进行概率采样：
+\textcolor{purple}{为直观展示结构感知选择性计算如何利用高分向量分布的 Pareto 效应缩减计算范围，图\ref{fig:pe-example}以包含 $1000$ 个稀疏向量的数据库为例，说明一次 Top-10 检索的执行过程。假设数据库经离线聚类后划分为 $10$ 个规模不等的簇，分别记为 $C_1,C_2,\ldots,C_{10}$。图\ref{fig:pe-example}（a）以二维散点图示意各簇的空间分布，其中每个散点表示一个数据库向量，空心圆表示簇代表，星形标记表示通过全量 FP32 内积计算确定的真实 Top-10 向量。}
+
+\begin{figure}[!htb]\centering
+\includegraphics[width=\linewidth,height=.35\textheight,keepaspectratio]{paretoes/pe-clusters-print.pdf}
+\caption{结构感知选择性计算示例。（a）查询向量驱动的簇级激活过程。（b）各簇代表得分及真实 Top-10 向量的分布}
+\label{fig:pe-example}
+\end{figure}
+
+\textcolor{purple}{对于给定查询向量 $q$，系统首先计算其与各簇代表的内积，并按照得分降序排列各簇，结果如图\ref{fig:pe-example}（b）所示。当探测簇数为 $2$ 时，系统激活代表得分最高的簇 $C_3$ 和 $C_7$，对应得分分别为 $95$ 和 $89$。图\ref{fig:pe-example}（a）中的金色散点表示参与后续内积计算的成员向量，蓝色散点表示被簇级剪枝跳过的成员向量。}
+
+\textcolor{purple}{簇 $C_3$ 和 $C_7$ 分别包含 $120$ 个和 $80$ 个成员向量，其中分别有 $5$ 个和 $3$ 个属于真实 Top-10。由图\ref{fig:pe-example}（b）可知，系统仅需扫描全库 $20\%$ 的向量，即可覆盖 $80\%$ 的真实 Top-10 向量，呈现出典型的二八效应。计入簇代表的计算开销后，单次查询共需执行 $10+200=210$ 次内积运算，较全量计算减少 $79\%$。}
+
+\textcolor{purple}{进一步将探测簇数增至 $3$，系统需额外激活簇 $C_4$，扫描其中的 $150$ 个向量，使候选保持率由 $80\%$ 提升至 $90\%$。若要覆盖全部真实 Top-10 向量，则需继续激活簇 $C_9$ 和 $C_1$，使扫描比例增至 $55\%$。由此可见，覆盖前 $80\%$ 的真实高分向量仅需扫描全库 $20\%$ 的向量，而覆盖剩余 $20\%$ 的真实高分向量则需额外扫描全库 $35\%$ 的向量，新增计算的边际收益显著降低。}
+
+\textcolor{purple}{这表明，利用稀疏向量的聚类结构，系统能够优先访问真实高分向量集中的矩阵区域，并通过调节探测簇数控制实际参与计算的矩阵规模，从而在召回率约束下削减计算范围冗余。}
+
+% -------------------------------------------------
+
+\section{基于聚类的多粒度剪枝与选择性计算方法}
+\label{sec:pe-method}
+
+针对稀疏相似度计算中的范围冗余，ParetoES 从簇和非零元素两个粒度缩减计算规模。在簇粒度，利用稀疏向量的方向特征构建聚类索引，根据查询向量与簇中心的相似度选择参与计算的子矩阵，跳过相关性较低的矩阵行。在非零元素粒度，进一步利用向量内部的幅值分布特征，剪除对相似度计算贡献较小的非零元素。两种剪枝方法分别减少参与计算的向量数量和单个向量的计算量，通过调节探测簇数与非零元素保留比例，实现召回率约束下的选择性计算。
+
+\subsection{面向稀疏向量的方向感知聚类与簇级剪枝}
+\label{sec:pe-spherical}
+\label{sec:pe-refine}
+\label{sec:pe-probing}
+
+聚类质量直接决定了满足目标召回率所需的向量扫描范围。针对传统 K-means 在高维稀疏向量上聚类效果退化的问题，ParetoES 在球面 K-means 的基础上，从初始簇中心选取、稀疏簇中心更新及簇结构细化三个方面进行优化，提出面向稀疏向量的方向感知聚类算法（Spherical K-means++ Refine），提高簇中心对簇内成员的表征能力，减少在线查询所需探测的簇数。
+
+\textbf{（1）基于方向相似性的球面聚类。}
+
+设向量数据库对应的稀疏矩阵为 $A\in\mathbb R^{m\times n}$，第 $i$ 个数据库向量为 $x_i=A_{i,:}^{\mathsf T}$。传统 K-means 以最小化簇内欧氏距离平方和为优化目标。对于任意两个非零向量 $x_i$ 和 $x_j$，设其夹角为 $\phi_{ij}$，则二者的欧氏距离平方可分解为
 \begin{equation}
- p(\bar x_i)=\frac{1-\max_{\mu\in\mathcal M}\bar x_i^{\mathsf T}\mu}
- {\sum_j(1-\max_{\mu\in\mathcal M}\bar x_j^{\mathsf T}\mu)}.
+ \|x_i-x_j\|_2^2
+ =(\|x_i\|_2-\|x_j\|_2)^2
+ +2\|x_i\|_2\|x_j\|_2(1-\cos\phi_{ij}).
+ \label{eq:pe-distance}
+\end{equation}
+
+式\eqref{eq:pe-distance}表明，欧氏距离同时受到向量模长与方向的影响。对于高维稀疏向量，非零元素的分布位置及相对权重决定了向量的特征方向。当向量模长较小时，即使其非零元素分布在完全不同的维度上，向量之间的欧氏距离仍可能较小。反之，方向相近的向量也可能因模长差异较大而被划入不同的簇，降低簇内成员的方向一致性。
+
+\begin{figure}[!htb]\centering
+\includegraphics[width=\linewidth,height=.35\textheight,keepaspectratio]{paretoes/kmeans_vs_spherical.pdf}
+\caption{传统 K-means 与球面 K-means 在六维稀疏向量上的聚类效果对比。（a）基于欧氏距离的聚类。（b）基于方向相似性的球面聚类。（c）两种聚类方法的簇中心与参考方向}
+\label{fig:pareto-cluster}
+\end{figure}
+
+为消除向量模长差异对聚类结果的影响，ParetoES 采用球面 K-means 聚类方法\cite{hornik2012spherical}，将非零向量归一化至单位球面，即 $\bar x_i=x_i/\|x_i\|_2$，并以余弦相似度衡量向量间的方向一致性。图\ref{fig:pareto-cluster}以六维稀疏向量为例，将六个特征维度映射为极坐标平面中依次相隔 $60^\circ$ 的参考方向。如图\ref{fig:pareto-cluster}（a）所示，受向量模长的影响，传统 K-means 将原点附近部分方向差异较大的向量划入同一簇。相比之下，图\ref{fig:pareto-cluster}（b）中的球面 K-means 能够将模长不同但方向相近的向量聚集于同一簇。图\ref{fig:pareto-cluster}（c）进一步表明，球面 K-means 所得簇中心与六个参考方向的偏差更小，能够更准确地表征稀疏向量的方向分布特征。
+
+\textbf{（2）簇中心初始化与稀疏化更新。}
+
+初始簇中心的分布直接影响聚类的收敛速度与最终质量。随机初始化容易使多个簇中心集中于相近方向，降低对特征空间的覆盖程度。为此，ParetoES 将 K-means++ 的距离采样策略\cite{arthur2006k}扩展至单位球面，在初始化过程中优先选取与已有簇中心方向差异较大的向量。
+
+设 $\mathcal U$ 为随机抽取的初始化样本索引集合，$\mathcal M$ 为已选簇中心集合。首先从 $\mathcal U$ 中随机选取一个向量作为初始簇中心，随后计算每个样本与最近簇中心之间的余弦距离 $d_i$，并据此确定其被选为下一个簇中心的概率 $p_i$，
+\begin{equation}
+ d_i=1-\max_{\mu\in\mathcal M}\bar x_i^{\mathsf T}\mu,
+ \qquad
+ p_i=\frac{d_i}{\sum_{j\in\mathcal U}d_j},
+ \quad i\in\mathcal U.
  \label{eq:spherical-init}
 \end{equation}
-该过程提高初始代表的方向多样性。原实现从大小为 $\min(0.01m,10000)$ 的候选子集中采样，以控制大规模初始化成本。零向量和分母为零的退化情况需要在预处理阶段单独处理，避免将无定义余弦值交给后续计算。
 
-迭代阶段先按最大内积将成员分配到簇，再以与归一化平均方向最相近的成员更新代表：
+由于单位球面上两个向量的欧氏距离平方等于其余弦距离的两倍，式\eqref{eq:spherical-init}保留了 K-means++ 按距离平方采样的特性。为降低大规模向量数据库上的初始化开销，ParetoES 将采样范围限制在规模为 $\min(\lfloor0.01m\rfloor,10000)$ 的随机样本子集内，完成初始化后再对全部数据库向量执行迭代聚类。
+
+设当前共有 $C$ 个簇，第 $c$ 个簇的中心为 $\mu_c$，成员索引集合为 $\mathcal I_c$。每轮迭代首先根据余弦相似度确定各向量的簇归属，
 \begin{equation}
- \mu_c=\argmax_{x\in\mathcal C_c} x^{\mathsf T}
- \frac{\sum_{u\in\mathcal C_c}u}{\norm{\sum_{u\in\mathcal C_c}u}_2}.
+ c(i)=\operatorname*{arg\,max}_{1\leq c\leq C}
+ \bar x_i^{\mathsf T}\mu_c,
+ \qquad
+ \mathcal I_c=\{i\mid c(i)=c\}.
+ \label{eq:pe-assign}
+\end{equation}
+
+传统球面 K-means 将簇内成员的归一化均值作为新的簇中心。由于稀疏向量的非零位置并不完全重合，求均值会使簇中心的非零元素数量显著增加。在线查询需要遍历全部簇中心，簇中心的稠密化将直接增加簇级筛选的访存量与计算量，削弱选择性计算的收益。
+
+针对这一问题，ParetoES 采用基于实际成员的稀疏簇中心更新方法。首先计算簇内成员的平均方向 $v_c$，再选取与该方向余弦相似度最高的成员向量作为新的簇中心，
+\begin{equation}
+\begin{aligned}
+ v_c&=\frac{\sum_{i\in\mathcal I_c}\bar x_i}
+ {\left\|\sum_{i\in\mathcal I_c}\bar x_i\right\|_2},\\
+ j_c&=\operatorname*{arg\,max}_{i\in\mathcal I_c}
+ \bar x_i^{\mathsf T}v_c,
+ \qquad
+ \mu_c=\bar x_{j_c}.
+\end{aligned}
  \label{eq:medoid}
 \end{equation}
-这里 $\argmax$ 返回成员向量，而非其索引。若平均方向范数过小，应保留可用代表或重新初始化。该成员代表与传统精确 K-means 均值更新不同，因此不直接套用经典 K-means 目标函数单调下降的证明。
 
-Refine 阶段对近重复簇进行合并，对方向凝聚度不足的簇进行拆分。实验采用合并阈值0.9 和拆分阈值0.6：代表余弦相似度过高时合并，成员与代表平均相似度不足时使用二分聚类并继续局部调整。最大细化轮数限制离线开销。上述阈值是实验配置，不是保证任意数据达到目标召回的通用常数。
+式\eqref{eq:medoid}选取的簇中心与簇内所有成员的余弦相似度之和最大，能够在保留原始向量稀疏结构的同时表征簇内成员的整体方向。该方法还使簇中心与成员向量具有一致的稀疏数据结构，为两个计算阶段复用存储格式与计算流水线提供了条件。
 
-\begin{algorithm}[htbp]\caption{方向敏感聚类与簇结构细化}\label{alg:cluster}
-\begin{algorithmic}[1]
-\REQUIRE 稀疏向量集合，初始簇数，合并与拆分阈值
-\ENSURE 簇集合、簇代表及成员索引
-\STATE 归一化非零向量，按式\eqref{eq:spherical-init}初始化代表
-\REPEAT
-\STATE 按最大方向相似度分配成员
-\STATE 按式\eqref{eq:medoid}更新实际成员代表
-\UNTIL{达到收敛条件或迭代上限}
-\STATE 合并代表高度相似的簇，并重新选择代表
-\FOR{凝聚度不足的簇}
-\STATE 进行二分聚类，重新分配成员并更新两个代表
-\STATE 在细化预算内重复调整
-\ENDFOR
-\STATE 输出簇及其连续存储区间
-\end{algorithmic}\end{algorithm}
+\textbf{（3）基于簇合并与拆分的聚类细化。}
 
-\subsection{基于候选簇探测的选择性计算}
-在线查询先计算与簇代表的相似度，再按探测预算选择候选簇。设选择集合为 $\mathcal P(x)$，则实际参与候选计算的行集合为 $\bigcup_{c\in\mathcal P(x)}\mathcal C_c$。由于各簇大小不同，簇数量比例不等于扫描向量比例；实验必须同时记录实际访问量，而不能仅以 $n_{\mathrm{probe}}/n_{\mathrm{list}}$ 估算运行时间。
+高维特征空间中的向量分布具有非均匀性，固定簇数的球面聚类容易在局部区域产生多个方向相近的簇，或将方向差异较大的向量划入同一簇。前者增加了相关区域的重复探测开销，后者降低了簇中心对成员向量的表征能力。为此，ParetoES 在球面聚类收敛后引入簇合并与拆分机制\cite{muhr2009automatic}，根据向量的实际分布自适应调整簇数及成员归属。
 
-硬件使用分布式簇探测，每个 ACPE 处理本地簇并接收 $sub\_nprobe$。原设计按 $\lceil n_{\mathrm{probe}}/32\rceil$ 分配每核预算，因此实际探测数还受取整和各核可用簇数限制。这种局部预算保证执行可扩展性，但与全局精确选择得分最高的 $n_{\mathrm{probe}}$ 个簇不同，需要通过端到端召回校准。
+簇合并以簇中心之间的余弦相似度衡量两个簇的方向一致性。每轮选取相似度最高的簇对 $(a,b)$，若 $\mu_a^{\mathsf T}\mu_b>\theta_{\mathrm{merge}}$，则合并两个簇的成员集合，并依据式\eqref{eq:medoid}重新选取簇中心。重复上述过程，直至所有簇对的相似度均不超过合并阈值 $\theta_{\mathrm{merge}}$。
 
-当探测预算增加，通常能够访问更多相关候选，但簇读取和内部计算成本也随之增加。对达到近全召回的设置，选择性收益可能显著缩小。因此，系统应面向目标召回进行参数选择，并保留接近全扫描时与基础加速器的比较。
-
-\subsection{量化与非零元素剪枝优化}
-聚类阶段使用浮点表示，以减少离线结构构建中的量化偏差；簇代表、候选与查询在检索阶段转换为 INT6。与第二章饱和裁剪形式不同，ParetoES 采用按最大绝对值缩放到 $[-31,31]$ 的对称量化：
+簇拆分以簇内成员与簇中心之间的平均余弦相似度衡量簇内凝聚度，
 \begin{equation}
- Q(v_j)=\round\left(\frac{31}{\max_t|v_t|}v_j\right).
+ g_c=\frac{1}{|\mathcal I_c|}
+ \sum_{i\in\mathcal I_c}\bar x_i^{\mathsf T}\mu_c.
+ \label{eq:pe-cohesion}
 \end{equation}
-该范围选择避免额外的饱和裁剪，但舍入误差仍然存在。采用不同缩放粒度时还应保持比较分数的可比性，不能将独立缩放后的整数内积无条件视为原始内积排序。
 
-本章沿用 ReSparse 的按幅值筛选思想，调整其阈值统计以适应高度稀疏数据。若均值包含大量零元素，全局平均绝对值可能很低，使多数行通过保护条件而无法有效剪枝。改用非零元素上的统计量可提高小值辨别能力，再结合聚类与探测预算在目标 Recall@100 下校准保留比例。该调整使第二章的元素级剪枝方法适配簇级选择性检索。
+
+当 $g_c<\theta_{\mathrm{split}}$ 时，表明簇内成员的方向较为分散。ParetoES 对该簇执行局部二分聚类，交替更新两个子簇的成员归属与簇中心，直至两个子簇的凝聚度均达到拆分阈值或达到局部迭代上限。本章分别取 $\theta_{\mathrm{merge}}=0.9$ 和 $\theta_{\mathrm{split}}=0.6$。
+
+算法\ref{alg:cluster}给出了方向感知聚类的完整流程。其中，簇中心初始化、成员分配、簇中心更新及簇内凝聚度计算分别采用式\eqref{eq:spherical-init}、式\eqref{eq:pe-assign}、式\eqref{eq:medoid}和式\eqref{eq:pe-cohesion}。
+
+\begin{algorithm}[!htbp]
+\accalgowidth{0.78\textwidth}
+\caption{面向稀疏向量的 Spherical K-means++ Refine 聚类算法}
+\label{alg:cluster}
+\small
+\begin{algorithmic}[1]
+\REQUIRE 稀疏矩阵 $A$，初始簇数 $C_0$，合并阈值 $\theta_{\mathrm{merge}}$，拆分阈值 $\theta_{\mathrm{split}}$，局部迭代上限 $J$
+\ENSURE 簇中心及成员索引集合 $\{(\mu_c,\mathcal I_c)\}_{c=1}^{C}$
+\STATE $\bar x_i\leftarrow x_i/\|x_i\|_2$ for each nonzero vector $x_i$
+\STATE Initialize $C_0$ centroids via spherical K-means++ on $\mathcal U$
+\REPEAT
+    \STATE $c(i)\leftarrow\operatorname*{arg\,max}_{c}
+    \bar x_i^{\mathsf T}\mu_c$ for each $\bar x_i$
+    \STATE $\mathcal I_c\leftarrow\{i\mid c(i)=c\}$,
+    $\mu_c\leftarrow\operatorname{Center}(\mathcal I_c)$ for each $c$
+\UNTIL{centroids converge}
+\WHILE{$\max_{a\neq b}\mu_a^{\mathsf T}\mu_b>\theta_{\mathrm{merge}}$}
+    \STATE $(a,b)\leftarrow\operatorname*{arg\,max}_{a\neq b}
+    \mu_a^{\mathsf T}\mu_b$
+    \STATE $\mathcal I_{\mathrm{new}}\leftarrow\mathcal I_a\cup\mathcal I_b$,
+    $\mu_{\mathrm{new}}\leftarrow\operatorname{Center}(\mathcal I_{\mathrm{new}})$
+    \STATE Replace clusters $a,b$ with
+    $(\mu_{\mathrm{new}},\mathcal I_{\mathrm{new}})$
+\ENDWHILE
+\FOR{each cluster $c$ with $g_c<\theta_{\mathrm{split}}$}
+    \STATE Split $\mathcal I_c$ into $\mathcal I_{c_1},\mathcal I_{c_2}$
+    via spherical 2-means
+    \STATE $\mu_{c_r}\leftarrow\operatorname{Center}(\mathcal I_{c_r})$
+    for $r\in\{1,2\}$, $j\leftarrow0$
+    \REPEAT
+        \STATE Reassign members of $\mathcal I_c$ to $c_1$ or $c_2$
+        \STATE Update $\mu_{c_1},\mu_{c_2}$ and $g_{c_1},g_{c_2}$,
+        $j\leftarrow j+1$
+    \UNTIL{$\min(g_{c_1},g_{c_2})\geq\theta_{\mathrm{split}}$ or $j=J$}
+    \STATE Replace cluster $c$ with $c_1$ and $c_2$
+\ENDFOR
+\STATE \textbf{return} $\{(\mu_c,\mathcal I_c)\}_{c=1}^{C}$
+\end{algorithmic}
+\end{algorithm}
+
+通过合并方向相近的簇，ParetoES 减少了冗余簇中心及相应的在线探测开销。通过拆分凝聚度较低的簇，进一步提高了簇级筛选的选择性，使查询能够跳过原簇内相关性较低的成员。最终簇数 $C$ 由初始簇数、向量分布及聚类细化阈值共同决定。
+
+经过上述聚类与结构细化，ParetoES 将原始稀疏矩阵划分为 $C$ 个具有较高方向一致性的子矩阵，并为每个子矩阵选取一个稀疏簇中心。在线查询时，系统首先计算查询向量与全部簇中心的内积，选取得分最高的 $n_{\mathrm{probe}}$ 个簇，并仅对相应的子矩阵执行稀疏相似度计算。通过调节探测簇数 $n_{\mathrm{probe}}$，系统能够根据目标召回率控制实际参与计算的矩阵行数，实现簇粒度的计算范围剪枝。
+
+簇级剪枝减少了参与相似度计算的向量数量，但选中簇内的稀疏向量仍包含部分对内积得分贡献较小的非零元素。为进一步削减子矩阵内部的冗余计算与数据访问，ParetoES 在方向感知聚类的基础上引入非零元素级剪枝方法。
+
+% --------------------------------------------
+
+
+
+\subsection{面向选择性计算的低比特量化与非零元素剪枝}
+\label{sec:pe-quant-prune}
+
+选择性计算使聚类误差与近似打分误差作用于不同的计算环节。聚类结果决定了哪些矩阵行将被同时读取，代表得分偏移可能使一个簇内的全部成员失去参与计算的机会。ParetoES 在离线聚类及簇细化时保留浮点精度，待簇结构确定后再将代表与成员向量转换为 INT6 表示。在线查询采用相同的量化规则。
+
+为充分利用正负方向上的对称表示范围，设待量化数据 $v$ 的最大绝对值为 $a_v=\max_j|v_j|$，则量化结果为
+\begin{equation}
+ Q(v_j)=\operatorname{round}\!\left(\frac{31v_j}{a_v}\right),
+ \qquad Q(v_j)\in[-31,31].
+ \label{eq:pe-quant}
+\end{equation}
+全零输入直接映射为零。该缩放方式将两端的最大幅值映射到可表示的整数范围内，省去了额外的饱和裁剪。以 $Q_M$、$Q_A$ 和 $Q_q$ 分别表示预处理后的簇代表矩阵、成员矩阵和查询向量，在线阶段先计算 $\widetilde s=Q_MQ_q$，再计算所选行的整数内积 $\widetilde y_{\mathcal I(q)}=(Q_A)_{\mathcal I(q)}Q_q$。
+
+在非零元素剪枝方面，第\ref{chap:acceles}章的 ReSparse 以全矩阵元素的平均绝对值作为保护阈值。当某行所有非零元素的幅值均超过该阈值时，保留整行。设参与剪枝的矩阵为 $B$，其密度为 $\delta$，非零元素集合为 $\Omega$。原保护阈值 $\mu_{\mathrm{all}}$ 与本章采用的非零元素平均幅值 $\mu_{\mathrm{nz}}$ 满足
+\begin{equation}
+ \mu_{\mathrm{nz}}=\frac{1}{|\Omega|}
+ \sum_{(i,j)\in\Omega}|B_{ij}|,\qquad
+ \mu_{\mathrm{all}}=\delta\,\mu_{\mathrm{nz}}.
+ \label{eq:pe-threshold}
+\end{equation}
+以密度为 $0.72\%$ 的 Sp.10M 为例，原阈值仅为非零元素平均幅值的 $0.72\%$。此时许多包含小幅值元素的行也能满足整行保护条件，降低保留比例对这些行的剪枝效果有限。改用 $\mu_{\mathrm{nz}}$ 后，保护阈值直接反映非零元素的幅值分布，更多行可以参与按幅值剪枝。
+
+簇级剪枝与非零元素级剪枝共同受到式\eqref{eq:pe-objective}中的召回率约束。离线校准时，在选定的聚类索引上改变非零元素保留比例 $\rho$，对各配置考察探测规模与最终召回率的关系。本章以 $\overline R_{100}\geq0.8$ 为基本要求，确定各数据集满足该要求的最小实测探测规模，再向更高召回率扩展。若更强的元素剪枝需要额外探测多个簇才能恢复召回率，则每行节省的运算可能被新增行抵消。因此，配置选择还需要比较满足同一召回率要求时的实际工作量与吞吐率。
+
+\subsection{选择性计算的计算与访存开销分析}
+\label{sec:pe-cost}
+
+设第 $c$ 个簇包含 $m_c$ 个成员，经过量化与剪枝后共有 $z_c$ 个非零元素。令 $z_Q=\sum_{c=1}^{C}z_c$，$z_M$ 为量化后簇代表矩阵的非零元素数。对于查询 $q$，分别定义探测簇比例、扫描向量比例及成员非零元素参与比例
+\begin{equation}
+ \pi(q)=\frac{|\mathcal P(q)|}{C},\qquad
+ \beta(q)=\frac{\sum_{c\in\mathcal P(q)}m_c}{m},\qquad
+ \gamma(q)=\frac{\sum_{c\in\mathcal P(q)}z_c}{z_Q}.
+ \label{eq:pe-ratios}
+\end{equation}
+当选中簇的平均规模大于全库平均簇规模时，$\beta(q)>\pi(q)$。若选中向量的平均非零元素数也高于全库平均水平，则 $\gamma(q)>\beta(q)$。这两项差异分别来自簇规模和向量稀疏度的变化。
+
+以一次非零元素乘加为一个工作量单位，在相同成员矩阵上，全量扫描的工作量为 $z_Q$。选择性计算包括簇代表打分与簇内打分，其工作量及削减比例分别为
+\begin{equation}
+ \begin{aligned}
+ W_{\mathrm{sel}}(q)&=z_M+\gamma(q)z_Q,\\
+ \eta_{\mathrm{comp}}(q)&=1-\frac{W_{\mathrm{sel}}(q)}{z_Q}
+ =1-\gamma(q)-\frac{z_M}{z_Q}.
+ \end{aligned}
+ \label{eq:pe-work}
+\end{equation}
+当跳过的成员非零元素数超过簇代表非零元素总数时，簇级选择产生净计算收益。增加簇数有助于细化选择范围，也会提高每次查询固定承担的代表打分成本。选用实际稀疏成员作为簇代表可以直接降低式\eqref{eq:pe-work}中的 $z_M$。
+
+进一步设 $z$ 为原始矩阵的非零元素数，沿用第\ref{chap:acceles}章的定义令 $\alpha=z_Q/z$。则选择性计算相对于原始矩阵全量计算的乘加次数之比为
+\begin{equation}
+ \frac{W_{\mathrm{sel}}(q)}{z}=\frac{z_M}{z}+\alpha\gamma(q).
+ \label{eq:pe-combine}
+\end{equation}
+其中 $\alpha$ 反映量化归零与非零元素剪枝的综合效果，$\gamma(q)$ 刻画在此基础上由簇级选择保留的工作量。两类剪枝对成员计算量的削减具有乘性关系。
+
+访存方面，记各通道簇代表区共占 $B_M$ 个数据包，第 $c$ 个簇的成员区占 $B_c$ 个数据包，单次查询需从 HBM 额外读取的索引及控制数据为 $B_{\mathrm{idx}}(q)$ 个包。以 512 位为传输单位，选择性计算的片外读取量为
+\begin{equation}
+ D_{\mathrm{sel}}(q)=64\left(B_M+
+ \sum_{c\in\mathcal P(q)}B_c+B_{\mathrm{idx}}(q)\right)
+ \quad\text{（字节）}.
+ \label{eq:pe-traffic}
+\end{equation}
+在簇数据块按包对齐时，$B_c=\lceil z_c/30\rceil$。忽略块尾填充且地址映射表已驻留片上时，式\eqref{eq:pe-traffic}近似为 $64(z_M+\gamma(q)z_Q)/30$ 字节。对于包含较多小簇的索引，频繁切换地址还会缩短连续突发读取的长度。因而，从访存量削减到查询时延下降，还需解决各核访问负载不均与簇间地址跳转问题。
+
+\section{面向选择性计算的多核负载均衡与数据布局}
+\label{sec:pe-balance}
+
+\subsection{候选簇访问特征与多核负载分析}
+\label{sec:pe-skew}
+
+第\ref{chap:acceles}章采用随机行重排缓解高分向量在少量分区内集中的问题。全量粗筛时，每个分区中的非零元素都会被访问，各核工作量主要取决于分区内的非零元素总数。选择性计算保留了同簇向量的连续性，每次查询仅激活部分簇。此时，存储容量均衡的分区也可能承担差异显著的查询负载。
+
+设第 $p$ 个核上的簇代表共含 $z_{M,p}$ 个非零元素，$\mathcal P_p(q)$ 为其选中的簇集合，$\Theta_p$ 为该核的有效非零元素处理吞吐率。在各核并行执行且主机等待所有局部结果的条件下，计算阶段用时可近似表示为
+\begin{equation}
+ W_p(q)=z_{M,p}+\sum_{c\in\mathcal P_p(q)}z_c,\qquad
+ T_{\mathrm{parallel}}(q)\approx
+ \max_{1\leq p\leq P}\frac{W_p(q)}{\Theta_p}.
+ \label{eq:pe-critical}
+\end{equation}
+式\eqref{eq:pe-work}中的总工作量决定了理想均衡条件下可获得的收益，式\eqref{eq:pe-critical}则表明，负载最重的核会限制实际并行性能。若一个核同时访问多个大簇，即使其余核已完成计算，当前查询仍需等待该核返回结果。
+
+在离线分配时，ParetoES 以一组代表性查询对簇内成员的累计访问次数估计各簇负载。设第 $p$ 个核在统计期间累计访问的成员向量数为 $L_p$，平均负载为 $\bar L$，采用变异系数（Coefficient of Variation，CV）与最大最小负载比 $\kappa$ 分别衡量整体离散程度和极端负载差异
+\begin{equation}
+ \mathrm{CV}=
+ \frac{\sqrt{P^{-1}\sum_{p=1}^{P}(L_p-\bar L)^2}}{\bar L}
+ \times100\%,\qquad
+ \kappa=\frac{\max_p L_p}{\min_p L_p}.
+ \label{eq:pe-cv}
+\end{equation}
+以 Sp.Baidu 上的 100 条查询为例，按簇编号顺序分配时，各核累计访问量介于 $358\,225$ 与 $1\,661\,109$ 个向量之间，CV 达到 $34.25\%$，最大负载为最小负载的 $4.64$ 倍。为降低热点聚集造成的执行拖尾，需要在分配簇时同时考虑簇大小与查询访问频率。
+
+\subsection{基于访问热点的层次化负载均衡方法}
+\label{sec:pe-hbalance}
+
+针对簇访问负载的长尾分布，本章提出层次化热点负载均衡方法（Hierarchical Hotspot-Balancing，H$^2$Balance）。该方法优先将高负载簇分散到不同的核，再利用其余簇逐步缩小核间负载差距。全部映射在离线阶段生成，在线检索直接使用分配后的数据布局。
+
+设代表性查询集合为 $\{q_t\}_{t=1}^{T}$。对每条查询，记录各簇中实际参与计算的向量数，得到访问统计矩阵 $H\in\mathbb R^{T\times C}$。每个簇的累计负载 $Q_c$ 为
+\begin{equation}
+ H_{t,c}=m_c\,\mathbf{1}\{c\in\mathcal P(q_t)\},\qquad
+ Q_c=\sum_{t=1}^{T}H_{t,c}.
+ \label{eq:pe-hot}
+\end{equation}
+当选中簇的全部成员均参与计算时，$Q_c$ 等于簇大小与该簇被探测次数的乘积。因此，频繁访问的小簇与访问频率较低的大簇均可能成为主要负载来源。
+
+按 $Q_c$ 降序排列各簇后，首先将负载最高的 $\min(P,C)$ 个簇分别分配给不同的核，避免多个主导负载集中在同一通道。随后依次处理剩余簇，每次将当前簇分配给累计负载最小的核，并立即更新该核负载。算法\ref{alg:hbalance}给出了具体过程。
+
+\begin{algorithm}[!htb]
+\caption{基于簇访问统计的 H$^2$Balance 多核负载分配}
+ \label{alg:hbalance}
+ \small
+ \begin{algorithmic}[1]
+ \REQUIRE 簇访问统计矩阵 $H$，计算核数 $P$
+ \ENSURE 簇到计算核的映射 $f$
+ \STATE 按式\eqref{eq:pe-hot}计算 $Q_c$，按降序生成簇编号序列 $(c_1,\ldots,c_C)$
+ \STATE 各核负载 $L_p\leftarrow0$，$h\leftarrow\min(P,C)$
+ \FOR{$i=1,\ldots,h$}
+   \STATE $f(c_i)\leftarrow i$，$L_i\leftarrow Q_{c_i}$
+ \ENDFOR
+ \FOR{$i=h+1,\ldots,C$}
+   \STATE $p^\star\leftarrow\operatorname*{arg\,min}_{p} L_p$
+   \STATE $f(c_i)\leftarrow p^\star$，$L_{p^\star}\leftarrow L_{p^\star}+Q_{c_i}$
+ \ENDFOR
+ \STATE 返回 $f$
+ \end{algorithmic}
+\end{algorithm}
+
+该方法只需在索引构建期间统计访问量并完成簇映射。使用含 $P$ 个节点的最小堆维护核负载时，簇排序与负载分配的时间复杂度分别为 $\mathcal O(C\log C)$ 和 $\mathcal O(C\log P)$。在线查询无需在核间迁移已选簇的数据。第\ref{sec:pe-balance-eval}节进一步考察该映射在新查询及查询分布变化时的负载均衡效果。
+
+\subsection{面向簇级访问的稀疏数据布局}
+\label{sec:pe-layout}
+
+簇到核的映射决定了每个核处理哪些簇，簇在 HBM 中的物理布局则决定了一次选簇需要发起哪些访存请求。对于映射到第 $p$ 个核的簇，ParetoES 将其代表与成员共同存放在该核绑定的 HBM 伪通道中。各簇代表连续存放在通道数据区的起始位置，成员向量按簇组织为连续的数据块。两类数据均采用第\ref{chap:acceles}章的 Ultra-CSR 格式编码。
+
+\begin{figure}[!htb]\centering
+\includegraphics[width=\linewidth,height=.35\textheight,keepaspectratio]{paretoes/pe-layout.pdf}
+\caption{簇代表与成员向量的同通道布局及选中簇的地址映射}\label{fig:pe-layout}
+\end{figure}
+
+如图\ref{fig:pe-layout}所示，设簇 $c$ 的起始包地址为 $a_c$，数据块长度为 $B_c$ 个包。核内地址映射表将本地簇编号转换为连续的读取区间 $[a_c,a_c+B_c)$。当簇 1 和簇 3 入选时，计算核分别定位两个簇的首包，连续读取 $B_1+B_3$ 个成员数据包，跳过簇 2 与簇 4。簇内各行无需单独寻址，簇间跳转次数随探测簇数变化。
+
+这种布局将查询过程中的片外访问组织为一次簇代表区顺序读取与若干次成员块突发读取。与按单个向量随机读取相比，簇级寻址使一条地址记录能够覆盖多行数据。与全量顺序扫描相比，计算核可以在发起传输前跳过整段未选中的地址区间。
 
 \section{面向选择性计算的 FPGA 加速架构}
-\subsection{ACPE 整体架构}
-ParetoES 在 Alveo U280 上配置32 个 ACPE，每个引擎绑定一个 HBM 伪通道，通过512 位接口读取本地数据。核心工作频率为225 MHz，32 路接口给出约460 GB/s 的理论传输能力；可持续有效带宽仍受具体访问模式和控制开销限制。
-\thesisfig[0.67]{paretoes/Architecture.pdf}{ParetoES 的多 ACPE 与 HBM 通道绑定架构}{fig:pareto-arch}{%
-各引擎在计算阶段独立处理本地簇，避免引擎间频繁同步。局部输出汇总后由主机形成最终候选结果。簇选择和簇内计算共用解码、乘法与归约流水，减少专用硬件重复。图\ref{fig:pareto-arch}所示架构通过相相同执行基础上的计算路径服务两个层级的筛选任务。
-}
+\label{sec:pe-architecture}
 
+\subsection{加速器整体架构}
+\label{sec:pe-arch}
 
-\subsection{候选簇筛选与计算流水线}
-ACPE 启动时读取位于本地 HBM 数据区头部的簇代表，使用 Ultra-CSR 连续解码并计算其与查询的内积。每个传输包承载30 个 INT6 非零元素，查询向量在 URAM 中复制15 份，提供30 个读取端口。归约后输出代表得分，交给局部排序单元确定待探测簇。
-\thesisfig[1.00]{paretoes/ACPE.pdf}{ACPE 的簇筛选、地址映射与簇内计算流水线}{fig:pareto-acpe}{%
-Mem Map 根据选中簇编号查找起始地址及范围，随后读取对应簇的数据块。簇间跳转具有随机性，簇内存储则按连续数据流组织。这种布局将原本全局散乱的访问限制在少量已选区域，且每次定位后可复用成熟的低比特稀疏流水。数据格式、索引结果与访存调度在簇粒度上保持一致，是选择性计算形成实际收益的关键。
-}
+如图\ref{fig:pareto-arch}所示，ParetoES 在 Alveo U280 上部署 32 个自适应簇探测引擎（Adaptive Cluster Probing Engine，ACPE），分别连接 32 个 HBM 伪通道。每个 ACPE 独立完成本地簇代表打分、候选簇定位与簇内相似度计算。各引擎的计算侧数据接口宽度为 512 位，工作频率为 $225$~MHz，对应的聚合峰值数据率为 $32\times64\times225$~MB/s，即 $460.8$~GB/s。
 
+\begin{figure}[!htb]\centering
+\includegraphics[width=\linewidth,height=.35\textheight,keepaspectratio]{paretoes/Architecture.pdf}
+\caption{ParetoES 的多核并行架构及 ACPE 与 HBM 伪通道的映射}\label{fig:pareto-arch}
+\end{figure}
 
-\subsection{分布式 Top-K 排序与结果更新}
-集中式 Bitonic 排序网络的比较器数量和深度随输入规模快速增长。对 $N=2^k$ 个输入，经典网络比较器数为 $Nk(k+1)/4$，深度为 $k(k+1)/2$。当 $N=512$ 时分别为11520 和45；当 $N=16$ 时为80 和10。32 个局部 Bitonic-16 总计2560 个比较器，显著小于单个512 输入网络。
+与第\ref{chap:acceles}章中按分区顺序读取矩阵的 Q-core 相比，ACPE 增加了从局部排序结果到访存地址生成单元的反馈路径。计算核可以依据前一阶段产生的簇编号决定后一阶段的数据来源，主机只需在查询开始时下发参数，并在各核完成计算后汇总结果。簇筛选与成员计算之间无需将中间得分传回主机。
 
-分布式方案通过局部候选集合降低排序规模，其质量取决于局部容量对目标结果的覆盖程度。局部 Top-16 的并集至多包含512 项，与精确全局 Top-512 具有不同的选择语义。ACPE 进一步将 Top-16 更新拆为四个 Top-4 单元，通过轻量轮询减短关键路径，随后完成局部排序与编号--得分同步传递。
+\subsection{自适应簇探测引擎}
+\label{sec:pe-acpe}
 
-实验在相同候选集合上比较32 路局部 Top-16 与精确全局选择，对五个数据集的 $K\leq200$ 设置测得100\% Recall，$K=512$ 时约为0.899 至0.903。该实验隔离局部候选截断的影响，并不表示完整选择性检索在任意探测预算下均达到100\%召回。
+簇代表筛选与簇内向量打分均可归结为稀疏矩阵与同一查询向量的乘法，但前者输出的簇编号决定后者的访存地址。ACPE 因此将簇探测、地址映射和稀疏内积计算连接为闭环：先顺序计算本地簇代表的得分，再依据排序结果定位选中簇，最后复用同一条流水线计算簇内成员向量的得分。
 
-\section{面向不规则计算的多核负载均衡方法}
-\subsection{候选簇访问与负载分布特征}
-选择性检索中，候选簇大小、热度和非零密度共同影响执行成本。仅按簇编号或数量均分，无法保证每个核的实际工作量接近。原论文在 Sp.Baidu 上用100 个查询统计簇级访问量，发现静态线性分配的 CV 为34.25\%，最大最小负载比为4.64，反映出明显执行拖尾\cite{paretoes2026}。
+\begin{figure}[!htb]\centering
+\includegraphics[width=\linewidth,height=.35\textheight,keepaspectratio]{paretoes/ACPE.pdf}
+\caption{ACPE 的簇代表筛选、稀疏内积计算与选中簇地址反馈数据流}\label{fig:pareto-acpe}
+\end{figure}
 
-\thesisfig[1.00]{paretoes/baidu_hotspot.pdf}{簇热点分布与负载均衡效果}{fig:pareto-hotspot}{%
-图\ref{fig:pareto-hotspot}说明热点分布与物理放置必须协同考虑。只将热点标识为“高频”并不足够，还需要避免多个热点聚集于同一通道；而对于不经常访问的大簇，也需保留对其实际工作量的统计。
-}
+图\ref{fig:pareto-acpe}按照数据流标出 ACPE 的七个环节。首先，HBM 伪通道起始区域连续存放本地簇代表，成员向量则按簇组成连续数据块。ACPE 先顺序读取簇代表；每次 512 位传输可提供一个包含 30 个非零元素的 Ultra-CSR 数据包。行索引解码器对包内行切换标志执行前缀 Popcount，恢复非零元素所属的行号，同时解析列索引与 INT6 数值。乘法阵列据列索引并行读取片上的查询向量分量，与相应数值相乘。为满足每周期 30 路查询向量读取需求，查询向量复制存入 15 份双端口 URAM，避免并行乘法因片上随机读取端口不足而串行化。
 
+随后，聚合器将同一行的乘积累加为内积得分，并将行号与得分一同送入 Top-16 更新器。更新器保留当前得分最高的 16 项，Bitonic-16 排序网络再对这些候选排序；比较交换过程中，索引与得分同步移动。簇代表阶段的行号对应本地簇编号，排序后的簇编号送至地址映射单元（Mem Map），查得成员数据块的起始地址及长度。ACPE 据此对选中簇发起地址跳转，并在簇内连续读取数据包，通过同一套解码、乘法、聚合与候选更新流水线计算成员得分。此时行号对应数据库向量的本地索引，更新器跨选中簇持续保留高分候选。两阶段复用片上的查询向量副本，切换数据块时无需重新装载查询。
 
-\subsection{\texorpdfstring{\hbalance{}}{H2Balance} 负载均衡策略}
-\hbalance{}采用热点画像、热点锚定和贪心分配三个步骤。先构建 $H[t,c]$，记录第 $t$ 个代表查询访问簇 $c$ 的向量工作量，并计算 $Q_c=\sum_tH[t,c]$。再将热度最高的至多32 个簇分别分配给不同核，防止主导负载的热点相互叠加。最后按累计负载将其余簇放置到当前最轻的核。
-\begin{algorithm}[htbp]\caption{基于代表查询的分层热点均衡}\label{alg:hbalance}
-\begin{algorithmic}[1]
-\REQUIRE 簇访问统计 $H$，计算核数 $P$
-\ENSURE 簇到核映射 $M$
-\STATE $Q_c\leftarrow\sum_tH[t,c]$，将簇按 $Q_c$ 降序排列
-\STATE 初始化各核负载 $L_p\leftarrow0$
-\FOR{前 $\min(P,C)$ 个热点簇}
-\STATE 分别锚定到不同核，更新对应 $L_p$
-\ENDFOR
-\FOR{其余簇 $c$}
-\STATE $p^*\leftarrow\argmin_pL_p$
-\STATE $M(c)\leftarrow p^*$，$L_{p^*}\leftarrow L_{p^*}+Q_c$
-\ENDFOR
-\STATE 按映射共同放置簇代表及成员数据
-\end{algorithmic}\end{algorithm}
+\subsection{分布式微型排序单元}
+\label{sec:pe-dmsu}
 
-该策略依据历史查询统计离线生成映射，在线查询沿用已有的数据放置。若查询分布显著变化，需要重新画像并更新映射；更新本身涉及数据搬移，其频率应由收益和维护成本共同决定。按访问向量数量统计也可能忽略簇间非零密度差异，部署时可进一步验证统计量与真实传输字节数或执行时间的相关性。
+簇级筛选需要依据代表得分确定访问顺序，簇内计算则需要从连续产生的行得分中保留高分候选。若在片上集中排序所有核的结果，比较逻辑与跨核连线会随输入规模增长。对于 $N=2^k$ 个输入，完全展开的双调排序网络\cite{chen2015energy}所需的比较交换单元数 $C_{\mathrm{sort}}$ 及网络深度 $D_{\mathrm{sort}}$ 分别为
+\begin{equation}
+ C_{\mathrm{sort}}(N)=\frac{Nk(k+1)}{4},\qquad
+ D_{\mathrm{sort}}(N)=\frac{k(k+1)}{2}.
+ \label{eq:pe-bitonic}
+\end{equation}
+集中式 Bitonic-512 网络需要 $11\,520$ 个比较交换单元和 45 级比较网络，而单个 Bitonic-16 仅需 80 个单元和 10 级比较网络。
 
-\subsection{数据布局与执行调度协同优化}
-完成映射后，将簇代表、地址表和成员数据放置在相应 ACPE 绑定的 HBM 通道。这样，逻辑上均衡的簇任务能够由本地数据流执行，避免跨通道读取重新引入瓶颈。运行时只需选择本地簇并顺序处理其数据区间，映射复杂度留在离线阶段。
+为此，ParetoES 在各 ACPE 内部署分布式微型排序单元（Distributed Micro-Sorting Unit，DMSU），将候选更新与局部排序直接接入内积计算流水线。32 个 Bitonic-16 网络共需 $2\,560$ 个比较交换单元，可同时完成各自的局部排序。相对于集中式网络，局部排序省去了跨核比较，保留了后续簇探测所需的核内顺序。
 
-负载均衡需要同时评估画像集合和未见查询。画像集合上接近完美的平均均衡，可能反映对已知分布的充分拟合；在未见查询或分布偏移下仍能降低 CV 与峰值负载，才能说明其具有一定鲁棒性。下一节分别考察画像查询、未见查询和受控分布偏移条件下的负载与性能。
+如图\ref{fig:pareto-acpe}所示，聚合器每完成一行计算就将结果送入 Top-16 更新器。为缩短候选比较与写回形成的关键路径，ACPE 将其拆分为四个并行 Top-4 更新单元，采用轮询方式调度输入。更新结束后，Bitonic-16 网络先归并四组局部候选，再完成排序，共经过 10 级流水线。排序后保留的索引与得分一一对应：簇代表阶段输出探测顺序，成员计算阶段输出本地高分向量。
 
-\section{实验评估与分析}
-\subsection{实验环境与评估方法}
-本章依据 ParetoES 研究的统一实验配置进行评估\cite{paretoes2026}。CPU 为 Intel Xeon Gold 5117 平台，配置56 个 vCPU、2.00 GHz 及256 GB 内存；GPU 使用 A100 40 GB 及 V100-SXM2 32 GB，CUDA 12.1。Faiss 版本为1.7.2，采用内积 IndexIVFFlat 及 IndexFlatIP 量化器，另以\texttt{sparse\_dot\_topn}作为精确全量参考。FPGA 实现使用 Vitis HLS 2023.2 及 Alveo U280，对比 AccelES 与既有 FPGA32 方案。
+成员打分结束后，每个核向主机提交至多 16 个候选。设第 $p$ 个核返回的索引集合为 $\mathcal S_p(q)$，则主机汇总的候选集合为
+\begin{equation}
+ \mathcal S(q)=\bigcup_{p=1}^{32}\mathcal S_p(q),\qquad
+ |\mathcal S(q)|\leq 512.
+ \label{eq:pe-superset}
+\end{equation}
+该并集为 Top-10 或 Top-100 检索提供扩大后的候选范围。若高分向量集中在同一计算核，局部容量限制可能引入额外遗漏。第\ref{sec:pe-quality}节在相同输入集合上单独评估这一影响。
 
-\begin{table}[htbp]\centering
-\caption{ParetoES 数据规模与离线预处理时间}\label{tab:pareto-data}
-\begin{tabular}{lrrrrr}\toprule
-数据集&行数&维度&密度&索引构建（s）&总预处理（s）\\\midrule
-Sp.Baidu&640000&900&14.02\%&71&160\\
-Sp.CC\_zh&2000000&900&2.12\%&92&165\\
-Sp.GloVe&400000&500&13.83\%&37&86\\
-Sp.Wiki News&1000000&900&3.04\%&76&144\\
-Sp.10M&10000000&524&0.72\%&363&680\\\bottomrule
-\end{tabular}
+\subsection{可配置簇探测与簇内计算流水线}
+\label{sec:pe-pipeline}
+
+应用调整目标召回率时，主要变化是各核需读取的簇数据块数量。ACPE 将式\eqref{eq:pe-local}中的本地探测上限 $b$ 作为运行时参数，通过 \texttt{sub\_nprobe} 接口由主机配置。簇代表打分完成后，控制器从排序结果中依次取出前 $b$ 个簇编号，地址映射单元（Mem Map）查询预装载的簇地址表，得到每个簇的数据块首地址与包数。HBM 接口先跳转至目标簇的首地址，再连续读取该簇的成员数据包；完成一个簇后，控制器依次访问下一个选中簇。
+
+以 Sp.Baidu 为例，当目标探测簇数由 128 增至 224 时，主机将每核探测上限由 4 调至 7。每个核按当前查询的代表得分依次读取本地排名靠前的簇，并在各簇之间持续更新成员候选。即使两条查询使用相同的探测上限，所访问的地址区间也可随代表得分发生变化。调整探测规模只需修改控制参数，无需重新综合 FPGA 或重排数据库。
+
+完成最后一个簇的计算后，各 ACPE 输出局部候选，由主机根据索引映射恢复原始向量标识。以 32 位标识计，32 个核每次查询返回的 512 个候选标识共占 $2$~KiB。簇代表得分和簇内中间结果均在片上处理，主机与 FPGA 之间的结果传输量由局部候选容量决定。
+
+\section{实验结果与分析}
+\label{sec:pe-evaluation}
+
+\subsection{实验设置}
+\label{sec:pe-setup}
+
+实验首先评估多粒度剪枝对计算范围与检索召回率的影响，随后在相近召回率下比较各平台的查询性能，并通过负载均衡与消融实验分析性能收益的来源，最后考察硬件资源占用和单次查询能耗。
+
+CPU 与 GPU 平台采用 Faiss 1.7.2\cite{douze2024faiss}，使用内积度量的 \texttt{IndexIVFFlat} 倒排索引和 \texttt{IndexFlatIP} 粗量化器，通过调整探测簇数获得不同召回率下的查询性能。CPU 平台为配备 Intel Xeon Gold 5117 的浪潮 NF5468M5 服务器，提供 56 个虚拟处理器，主频为 $2.00$~GHz，内存容量为 $256$~GB。GPU 平台采用 NVIDIA A100（40~GB）和 V100-SXM2（32~GB），CUDA 版本为 12.1。实验在 CPU 上调用 \texttt{sparse\_dot\_topn} 库\cite{sparsedottopn}执行全量稀疏内积计算与 Top-$K$ 选择，以所得结果作为计算召回率的参照。
+
+FPGA 平台采用 Alveo U280，开发工具为 Vitis HLS 2023.2。实验选取 Parravicini 等人提出的 FP32 加速器\cite{scaling_2021}和第\ref{chap:acceles}章的 AccelES\cite{jqzhai2025AccelES}作为全量计算基线，分别记为 FPGA32 和 AccelES。前者对全库执行 FP32 计算，后者采用 INT6 低比特全量粗筛。两种基线的扫描范围均固定，可用于分析选择性计算相对全量计算的增量收益。
+
+\begin{table}[!htb]
+ \centering
+\caption{稀疏向量数据库的规模及离线预处理时间}
+ \label{tab:pareto-data}
+ \small
+ \setlength{\tabcolsep}{4pt}
+ \begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrr@{}}\toprule
+ 数据集 & 向量数（万） & 维度 & 密度 & 建索引（s） & 其余步骤（s） & 总计（s）\\\midrule
+ Sp.Baidu     & 64 & 900 & 14.02\% & 71 & 89 & 160\\
+ Sp.CC\_zh    & 200 & 900 & 2.12\% & 92 & 73 & 165\\
+ Sp.GloVe     & 40 & 500 & 13.83\% & 37 & 49 & 86\\
+ Sp.Wiki News & 100 & 900 & 3.04\% & 76 & 68 & 144\\
+ Sp.10M       & 1000 & 524 & 0.72\% & 363 & 317 & 680\\\bottomrule
+ \end{tabular*}
 \end{table}
 
-表\ref{tab:pareto-data}包括四个真实语料派生数据集及一个人工千万行数据集。Sp.10M 包含524 维特征，密度为0.72\%，其构造参数与第二章的人工10M 矩阵不同。索引构建在 A100 上完成，总预处理还包括量化、ReSparse 及均衡。在线 QPS 不包含一次性构建时间，因此适用于可摊销索引成本的多查询场景。
+表\ref{tab:pareto-data}列出了四组真实语料数据集与一组人工数据集。真实数据沿用第\ref{chap:acceles}章的稀疏编码方法\cite{sparse_2015}，由 Baidu、CC\_zh、GloVe 和 Wiki News 的稠密嵌入构建\cite{baidu_encyclopedia_2018,cc_zh_2018,glove_2014,crawl_2018}。本章另构建了包含 1000 万条 524 维向量的 Sp.10M，矩阵密度为 $0.72\%$，用于考察千万级规模与高稀疏度共同作用下的检索性能。
 
-评估分为三类：同目标 Recall 下的跨平台 QPS 比较、与固定全量计算加速器的比较，以及固定架构下逐项启用算法和系统模块的消融。对 Recall@100 位于0.8 至1.0 区间的曲线汇总值与单点最大加速比分别取得，不将两种统计量相互替代。
+聚类索引在 A100 上构建。聚类方法对比实验取初始簇数 $C_0\approx\sqrt{m/2}$，球面聚类、层次聚类和谱聚类的迭代上限设为 1000，以簇中心最大位移的二范数低于 $10^{-4}$ 作为收敛判据。四组真实数据的索引构建时间为 $37$ 至 $92$~s，计入量化、剪枝及负载均衡后，总预处理时间为 $86$ 至 $165$~s。Sp.10M 的总预处理时间为 $680$~s。索引在多次查询间复用，在线吞吐率统计从索引构建完成后开始。
 
-\subsection{计算质量与吞吐率权衡}
-图\ref{fig:pareto-performance}和图\ref{fig:pareto-performance10}分别展示五个数据集上的 Recall@100 与 Recall@10 曲线。探测预算增加时，系统访问更多候选，吞吐通常下降；不同聚类方法在相同扫描预算下的召回差异，决定了达到目标召回所需的实际工作量。完整 ParetoES 相对 A100 的加速范围为1.54 至79.34 倍，所报告几何平均为14.77 倍；相对 CPU 的范围为28.95 至540.73 倍。这些结果反映所评估数据集与召回区间内的端到端收益。
-\thesisfig[0.86]{paretoes/performance.pdf}{Recall@100 目标下的端到端检索吞吐}{fig:pareto-performance}{%
-以 Sp.Baidu 为例，表\ref{tab:pareto-qps}在接近的召回目标下列出 QPS。ParetoES 在约0.8 召回时达到4761.9 QPS，而接近1.0 召回时为1851.9 QPS。质量目标改变后吞吐并非保持不变，说明选择性计算将应用容忍度转化为实际扫描量的调节空间。
-}
+实验按式\eqref{eq:recall}分别计算 Recall@10 与 Recall@100，在相近的实测召回率下比较查询吞吐率及第 99 百分位（P99）时延。对可调探测规模的系统，逐步增加探测簇数得到召回率与吞吐率曲线。全量计算基线采用各自固定的执行配置，其吞吐率作为各召回目标下的参照。
 
-\thesisfig[.96]{paretoes/performance10.pdf}{Recall@10 目标下的端到端检索吞吐}{fig:pareto-performance10}{%
-图\ref{fig:pareto-performance10}给出 Recall@10 下的性能比较，子图依次对应 Sp.Baidu、Sp.CC\_zh、Sp.GloVe、Sp.Wiki News 和 Sp.10M。与 Recall@100 相比，输出规模和排序边界发生变化，各系统达到相同召回目标所需的探测预算也相应改变。因此，两个指标分别评价，性能曲线均以各自的精确 Top-K 集合作为参考。
-}
+\subsection{多粒度剪枝对计算范围与检索召回率的影响}
+\label{sec:pe-quality}
 
-\begin{table}[htbp]\centering
-\caption{Sp.Baidu 在匹配召回水平下的 QPS}\label{tab:pareto-qps}
-\begin{tabular}{lrrr}\toprule
-系统&Recall 约0.8&Recall 约0.9&Recall 约1.0\\\midrule
-ParetoES&4761.9&2857.1&1851.9\\
-Faiss-A100&1172.5&834.9&558.9\\
-Faiss-V100&806.5&567.9&357.7\\
-Faiss-CPU&45.6&30.3&22.9\\
-AccelES&1818.2&1818.2&1818.2\\
-FPGA32&425.5&425.5&425.5\\\bottomrule
-\end{tabular}
+图\ref{fig:analysis-regions}以式\eqref{eq:pe-ratios}中的扫描向量比例 $\beta$ 为横坐标，比较相同扫描范围下各聚类方法的 Recall@100。沿水平方向比较各曲线可以得到达到目标召回率所需的扫描比例，曲线越靠左，所需访问的成员向量越少。
+
+\begin{figure}[!htb]\centering
+\includegraphics[width=\linewidth,height=.40\textheight,keepaspectratio]{paretoes/recall-scannedVectors_with_resparse.pdf}
+\caption{五组数据集上聚类方法与非零元素剪枝对扫描向量比例及 Recall@100 的影响}\label{fig:analysis-regions}
+\end{figure}
+
+以图\ref{fig:analysis-regions}（b）中的 Sp.CC\_zh 为例，当 Recall@100 约为 $0.95$ 时，Faiss 的 K-means 索引需扫描接近一半的向量，采用聚类细化和 ReSparse 后，扫描比例约为 $20\%$。图\ref{fig:analysis-regions}（d）中的 Sp.Wiki News 呈现出更明显的差异。将两种均启用 ReSparse 的球面聚类方法进行对比可见，细化簇结构后，在较低的扫描比例下即可取得更高的召回率。其原因是合并近似重复的簇减少了相近方向对探测名额的竞争，拆分松散簇则提高了簇代表对成员方向的区分能力。随着召回率接近 1，系统需要覆盖分布在更多簇中的高分向量，各方法所需的扫描范围随之扩大。
+
+\begin{figure}[!htb]\centering
+\includegraphics[width=\linewidth,height=.35\textheight,keepaspectratio]{paretoes/nnz_absolute_comparison.pdf}
+\caption{原始矩阵、仅量化及量化结合两种 ReSparse 策略后的非零元素数量}\label{fig:pareto-nnz}
+\end{figure}
+
+图\ref{fig:pareto-nnz}进一步比较了成员矩阵中非零元素数量的变化。以原始矩阵为基准，量化结合原 ReSparse 的平均非零元素削减比例为 $23.93\%$，采用改进方法后提高至 $37.41\%$，在 Sp.Wiki News 上达到 $61.25\%$。在最稀疏的 Sp.10M 上，原方法仅减少 $2.34\%$ 的非零元素，改进后削减比例提高至 $11.48\%$。这一结果与式\eqref{eq:pe-threshold}的分析一致，排除零元素对保护阈值的影响后，更多包含小幅值元素的向量能够参与剪枝。按式\eqref{eq:pe-combine}，这一优化降低了成员矩阵的非零元素保留率 $\alpha$，簇级选择进一步将实际参与计算的范围缩小至其中的 $\gamma(q)$。
+
+\begin{table}[!htb]
+ \centering
+\caption{相同候选集合上分布式局部选择相对全局精确选择的平均覆盖率}
+ \label{tab:pe-decomp}
+ \small
+ \setlength{\tabcolsep}{3pt}
+ \begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrrrr@{}}\toprule
+ 数据集与 $K$ & 10 & 30 & 50 & 100 & 200 & 300 & 400 & 512\\\midrule
+ Sp.Baidu     &1.000&1.000&1.000&1.000&1.000&0.997&0.974&0.899\\
+ Sp.CC\_zh    &1.000&1.000&1.000&1.000&1.000&0.996&0.972&0.900\\
+ Sp.GloVe     &1.000&1.000&1.000&1.000&1.000&0.998&0.975&0.900\\
+ Sp.Wiki News &1.000&1.000&1.000&1.000&1.000&0.997&0.975&0.902\\
+ Sp.10M       &1.000&1.000&1.000&1.000&1.000&0.997&0.974&0.903\\\bottomrule
+ \end{tabular*}
 \end{table}
 
-对应 ParetoES 探测配置为128/398、224/398 和384/398，Faiss 配置为180/400、240/400 和400/400。相同召回并不要求相同探测数，聚类质量本身属于系统收益来源。若需隔离架构效果，应进一步固定聚类方法，不能将该表所有差异归因于 FPGA 硬件。
+为单独考察式\eqref{eq:pe-loss}中局部候选容量的影响，实验固定进入排序阶段的向量及其得分，以全局精确选择得到的前 $K$ 项为参照，统计 32 个局部 Top-16 集合的并集对这些向量的覆盖率。如表\ref{tab:pe-decomp}所示，在 $K\leq200$ 的各测试点，五组数据集的平均覆盖率均为 $100\%$。当 $K=512$ 时，覆盖率降至 $89.9\%$ 至 $90.3\%$。可见，在本章关注的 Top-10 和 Top-100 场景中，局部候选容量足以覆盖进入排序阶段的高分向量，端到端召回率还取决于前序簇探测及近似打分的质量。
+
+\subsection{召回率约束下的跨平台检索性能}
+\label{sec:pe-performance}
+
+图\ref{fig:pareto-performance}比较了五组数据集上各平台的端到端检索吞吐率。上、下两行分别对应 Recall@100 和 Recall@10。随着目标召回率提高，Faiss 与 ParetoES 需要扩大探测范围，簇内计算量与数据读取量同步增加。不同数据集上的曲线下降速度存在差异，反映了高分向量在各簇中的集中程度对检索性能的影响。
+
+\begin{figure}[!htb]\centering
+\includegraphics[width=\linewidth,height=.35\textheight,keepaspectratio]{paretoes/performance.pdf}
+\caption{不同召回率下的跨平台检索吞吐率。（a）至（e）为 Recall@100。（f）至（j）为 Recall@10}\label{fig:pareto-performance}\label{fig:pareto-performance10}
+\end{figure}
+
+在相近召回率下，ParetoES 相对于 Faiss-A100 的吞吐率加速比为 $1.54\times$ 至 $79.34\times$，几何平均为 $14.77\times$。相对于 Faiss-CPU，加速比为 $28.95\times$ 至 $540.73\times$，几何平均为 $225.51\times$。受显存容量限制，V100 的对比覆盖四组真实数据集，ParetoES 相对于该平台的几何平均加速比为 $12.92\times$。在大规模、高稀疏度的 Sp.10M 上，簇级筛选与按非零元素组织的并行计算共同减少了实际处理的数据量，性能优势尤为明显。
+
+\begin{table}[!htb]
+ \centering
+\caption{Sp.Baidu 上各平台的查询吞吐率（QPS）及探测配置}
+ \label{tab:pareto-qps}
+ \small
+ \setlength{\tabcolsep}{3pt}
+ \begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrr@{}}\toprule
+ 系统 & Recall@100 $\approx0.8$ & Recall@100 $\approx0.9$ & Recall@100 $\approx1.0$\\\midrule
+ ParetoES & 4761.9 (128/398) & 2857.1 (224/398) & 1851.9 (384/398)\\
+ Faiss-A100 & 1172.5 (180/400) & 834.9 (240/400) & 558.9 (400/400)\\
+ Faiss-V100 & 806.5 (180/400) & 567.9 (240/400) & 357.7 (400/400)\\
+ Faiss-CPU & 45.6 (180/400) & 30.3 (240/400) & 22.9 (400/400)\\
+ AccelES & 1818.2 & 1818.2 & 1818.2\\
+ FPGA32 & 425.5 & 425.5 & 425.5\\\bottomrule
+ \end{tabular*}
+\end{table}
+
+以 Sp.Baidu 为例，表\ref{tab:pareto-qps}中括号内的数值依次为探测簇数与总簇数。当 Recall@100 约为 $0.8$ 时，ParetoES 在 398 个簇中探测 128 个，Faiss 则需在 400 个簇中探测 180 个。此时 ParetoES 的吞吐率为 $4761.9$~QPS，分别达到 Faiss-A100、Faiss-V100 和 Faiss-CPU 的 $4.1$、$5.9$ 和 $104.4$ 倍。当 Recall@100 接近 $1.0$ 时，两种系统的探测范围均接近全库，ParetoES 仍可达到 $1851.9$~QPS。第\ref{sec:pe-ablation}节进一步固定聚类方法，分析计算架构对这一性能差异的贡献。
+
+\begin{figure}[!htb]\centering
+\includegraphics[width=\linewidth,height=.35\textheight,keepaspectratio]{paretoes/P99_latency.pdf}
+\caption{Sp.GloVe 在不同 Recall@100 下的单次查询时延分布与 P99 时延}\label{fig:pareto-latency}
+\end{figure}
+
+在相同探测规模下，不同查询选中的簇大小及其所在通道可能存在差异，因而还需要考察执行时间较长的查询。图\ref{fig:pareto-latency}给出了 Sp.GloVe 上的时延分布，白色标记表示 P99 时延，阴影表示第 25 至第 75 百分位的时延区间。在 Recall@100 为 $0.8$ 至 $1.0$ 的范围内，ParetoES 相对于 Faiss-CPU 和 Faiss-GPU 的 P99 时延平均加速比分别为 $179.6\times$ 和 $5.5\times$。
 
 \subsection{与全量计算加速器的性能比较}
-在 Recall@100 为0.8 至1.0 的评估区间内，ParetoES 相对 AccelES 和 FPGA32 的平均吞吐提升分别为2.27 和7.61 倍；接近全召回时，相应平均提升缩小为1.21 和3.89 倍。Sp.Baidu 上接近全召回的 ParetoES 仅比 AccelES 高约1.02 倍，说明范围裁剪优势接近消失后，簇定位开销会抵消部分收益。
+\label{sec:pe-baselines}
 
-上述结果说明，ParetoES 通过可配置的探测预算提供质量--吞吐率权衡，其收益随召回目标和数据结构变化。允许适度召回损失时，候选范围缩减带来更显著的优势。对需要极高候选覆盖且数据库结构不易分离的任务，AccelES 仍具有流程较简单、行为较稳定的价值。
+在相同 FPGA 平台上，AccelES 与 ParetoES 均采用低比特计算和非零元素级并行流水线。两者的主要差异在于，AccelES 每次查询都需要遍历低比特矩阵，而 ParetoES 可以通过探测规模调节参与计算的矩阵行数。对五组数据集在 Recall@100 为 $0.8$ 至 $1.0$ 区间内的吞吐率进行比较，ParetoES 的平均吞吐率分别达到 AccelES 和 FPGA32 的 $2.27$ 倍与 $7.61$ 倍。当 Recall@100 接近 $1.0$ 时，相应的平均加速比分别为 $1.21\times$ 和 $3.89\times$。
 
-\subsection{关键技术消融与负载均衡分析}
-增强 ReSparse 在五个数据集上报告平均37.41\%和最高61.25\%的非零剪枝比例。原始 ReSparse 在 Sp.10M 上只删除2.34\%，改进后为11.48\%，说明非零统计阈值能够改善极高稀疏度下的剪枝能力。图\ref{fig:pareto-nnz}展示相应非零数变化，质量仍需结合簇选择后的最终召回判断。
-\thesisfig[0.85]{paretoes/nnz_absolute_comparison.pdf}{量化与增强 ReSparse 对非零元素数量的影响}{fig:pareto-nnz}{%
-图\ref{fig:pareto-nnz}表明，非零元素的减少幅度会随数据集和剪枝策略变化。因而，元素数量是解释访问成本的中间指标，仍需与最终召回率和实际扫描范围结合判断其有效性。
-}
+表\ref{tab:pareto-qps}中的三个工作点说明了加速比随召回率变化的原因。Sp.Baidu 上每核分别探测 4、7 和 12 个簇，按簇数计算，系统相应跳过约 $68\%$、$44\%$ 和 $4\%$ 的簇，吞吐率分别为 AccelES 的 $2.6$、$1.6$ 和 $1.02$ 倍。探测 384 个簇时，系统仅跳过 14 个簇，仍需读取全部簇代表，并在每个核上定位至多 12 个成员数据块。此时跳过成员计算节省的时间与新增的簇探测开销接近。降低目标召回率后，固定的簇代表打分开销可以由更大范围的成员计算削减抵消，选择性计算的优势随之扩大。
 
+\subsection{多核负载均衡效果分析}
+\label{sec:pe-balance-eval}
 
-\thesisfig[0.62]{paretoes/roofline_ablationStack.pdf}{ParetoES 优化组合的吞吐变化}{fig:pareto-ablation}{%
-Sp.CC\_zh 上的优化栈从 K-means 配置的3307 QPS，依次提高到聚类细化后的3622 QPS、加入\hbalance{}后的4065 QPS，以及完整配置的5869 QPS。图\ref{fig:pareto-ablation}展示组合收益。该序列显示各模块组合后获得持续改善，相邻配置的增幅体现模块在已有优化基础上的增量贡献，包含模块之间的交互作用。
-}
+图\ref{fig:pareto-hotspot}比较了 Sp.Baidu 在按簇编号分配与采用 H$^2$Balance 时的多核负载。图中每列对应一个计算核，颜色深浅反映各簇的累计向量访问量。重排前，多个高负载簇分布在同一列中。重排后，优先分配的热点簇分散在各核，剩余簇按累计负载补入。对于构建映射所用的 100 条查询，各核累计访问量由 $358\,225$ 至 $1\,661\,109$ 个向量收窄至 $930\,433$ 至 $930\,649$ 个向量，CV 由 $34.25\%$ 降至约 $0.01\%$。
 
+\begin{figure}[!htb]\centering
+\includegraphics[width=\linewidth,height=.55\textheight,keepaspectratio]{paretoes/baidu_hotspot.pdf}
+\caption{Sp.Baidu 上的簇访问与多核负载分布。（a）按簇编号分配。（b）采用 H$^2$Balance 分配。（c）不同查询集合及数据布局下的各核负载}\label{fig:pareto-hotspot}
+\end{figure}
 
-\hbalance{}在画像查询集合上将 Sp.Baidu 负载 CV 由34.25\%降至约0.01\%；在100 个未见查询上降至5.16\%，最大最小比降至1.24，并在 Recall@100 为0.8 时带来37.52\%吞吐提升。对查询加入0.2 正偏置后再归一化的受控偏移实验中，CV 由36.27\%降至12.25\%，最大最小比由4.48 降至1.63。这些结果说明历史映射在一定分布变化下仍有帮助，但分布偏移会削弱均衡效果，表明映射有效性依赖画像与实际查询分布的接近程度。
+固定离线映射后，进一步使用 100 条未参与热点统计的查询进行测试。各核累计负载的 CV 为 $5.16\%$，最大最小负载比为 $1.24$。与按簇编号分配相比，在 Recall@100 为 $0.8$ 时，查询吞吐率提高了 $37.52\%$。这一结果表明，分散热点簇可以降低最繁忙计算核的负载，使各核更接近同时完成查询。
 
-实验还固定 K-means 基线以隔离架构差异，在匹配 Recall 区间下报告相对 A100 和 CPU 分别7.9 和194.5 倍 QPS。将 ReSparse 应用于 Faiss 后，CPU 平均提高约14\%，GPU 却下降约7\%。这说明元素减少是否形成加速，取决于稀疏执行结构能否有效利用剩余工作量。
+为考察查询分布变化的影响，实验在归一化前对查询分量施加 $0.2$ 的正偏置。在偏移后的查询集合上，H$^2$Balance 将负载 CV 从 $36.27\%$ 降至 $12.25\%$，最大最小负载比从 $4.48$ 降至 $1.63$，峰值负载降低 $28.74\%$。与同分布新查询相比，偏移后的负载离散程度有所增加，说明簇访问热度随查询分布发生了变化。此时，离线映射仍能分散部分持续活跃的热点簇。
 
-\subsection{能耗与硬件资源开销分析}
-ParetoES 利用 INT6 与 DSP 复用降低算术资源成本，同时在 URAM 中复制查询向量，支持30 路并行读取。分布式微型排序增加局部逻辑，但避免集中式大规模排序网络。通过将 Top-16 更新分解为多个小单元，核心达到225 MHz。测得功耗为59 W，在相应资源评估配置下能效为1.38 GOPS/W。
+\subsection{关键技术消融实验}
+\label{sec:pe-ablation}
 
-吞吐提升能否转化为单查询能耗下降，可用 $E_{\mathrm{query}}=P\,T_{\mathrm{query}}$ 分析。即使即时功耗略有增加，缩短处理时间仍可能降低单次能耗。但应保持功耗测量范围一致，并区分板卡与整机功耗。本章侧重运行功耗与单查询能耗，部署成本还取决于设备价格、利用率和服务周期。
-\thesisfig[0.67]{paretoes/P99_latency.pdf}{Sp.GloVe 不同召回目标下的 P99 查询延迟}{fig:pareto-latency}{%
-图\ref{fig:pareto-latency}关注尾延迟，而不仅是平均 QPS。在 Sp.GloVe 高召回区间，实验测得相对 Faiss-CPU 与 Faiss-GPU 的平均 P99 加速分别为179.6 和5.5 倍。该结果与簇选择减少工作量、热点均衡减轻执行拖尾相一致；若要区分二者对尾延迟的独立贡献，还需要在相同查询序列上分别启用模块进行评估。
-}
+为区分聚类、负载均衡和非零元素剪枝的贡献，实验在 Sp.CC\_zh 上逐项启用上述优化，并在 Recall@100 为 $0.8$ 至 $1.0$ 的区间内统计各配置的平均吞吐率。图\ref{fig:pareto-ablation}中，采用普通 K-means 的 ParetoES 已达到 $3307$~QPS，高于 AccelES 的 $2778$~QPS，表明仅引入簇级选择即可减少全量扫描开销。
 
+\begin{figure}[!htb]\centering
+\includegraphics[width=\linewidth,height=.40\textheight,keepaspectratio]{paretoes/ablation_study_of_performance.pdf}
+\caption{Sp.CC\_zh 上聚类细化、负载均衡与非零元素剪枝对检索吞吐率的影响}\label{fig:pareto-ablation}
+\end{figure}
 
-\input{body/expansion/pareto_deep}
-\input{body/expansion/pareto_cases}
+采用 Spherical K-means++ Refine 后，平均吞吐率提高至 $3622$~QPS。H$^2$Balance 进一步将吞吐率提高至 $4065$~QPS，此时各核处理的簇分布更加均衡。最后，在选中簇内引入改进的 ReSparse，吞吐率达到 $5869$~QPS，分别为 AccelES 和 FPGA32 的 $2.11$ 倍和 $6.75$ 倍。各步优化依次作用于达到目标召回率所需的扫描范围、最繁忙核承担的工作量及每个簇内的非零元素数量。
+
+进一步固定各平台的聚类方法为 K-means，在相同召回率区间内比较计算架构。ParetoES 的吞吐率分别达到 Faiss-A100 与 Faiss-CPU 的 $7.9$ 倍和 $194.5$ 倍。为 Faiss 引入 ReSparse 后，CPU 吞吐率平均提高约 $14\%$，GPU 吞吐率下降约 $7\%$。结合第\ref{chap:acceles}章的跨平台实验可知，剪枝收益与执行方式密切相关。ACPE 以非零元素为单位组织数据传输与乘加运算，剪枝后各簇所需的数据包随之减少，读取与计算流水线的执行周期也相应缩短。
+
+\subsection{硬件资源占用与能效}
+\label{sec:pe-resource}
+
+表\ref{tab:pe-resource}比较了 Sp.Baidu 上 Recall@100 接近 $1.0$ 时各平台的资源占用与能效。三种 FPGA 实现均部署于 Alveo U280，表中 AccelES 采用 INT6 粗筛配置。ParetoES 延续了每个数据包并行处理 30 个非零元素的计算方式，DSP 和 URAM 使用率与 AccelES 相同。为支持本地排序、簇地址映射及访存控制，LUT 与 BRAM 使用率分别由 $44\%$ 和 $17\%$ 增至 $54\%$ 和 $34\%$。通过将 Top-16 更新器拆分为四个并行 Top-4 单元，计算核心的工作频率由 $210$~MHz 提高至 $225$~MHz。
+
+\begin{table}[!htb]
+ \centering
+\caption{Sp.Baidu 上高召回率配置的硬件资源占用、计算吞吐率与能效}
+ \label{tab:pe-resource}
+ \small
+ \setlength{\tabcolsep}{3pt}
+ \begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrr@{}}\toprule
+ 指标 & FPGA32 & AccelES & ParetoES & Faiss-CPU & Faiss-A100\\\midrule
+ LUT 使用率  &46\%&44\%&54\%&--&--\\
+ FF 使用率   &39\%&38\%&37\%&--&--\\
+ DSP 使用率  &18\%&13\%&13\%&--&--\\
+ BRAM 使用率 &28\%&17\%&34\%&--&--\\
+ URAM 使用率 &46\%&63\%&63\%&--&--\\
+ 工作频率（MHz）&203&210&225&2000&1410\\
+ 计算吞吐率（GOPS）&34.1&83.3&81.5&4.6&44.8\\
+ 功耗（W）&54&55&59&250&250\\
+ 能效（GOPS/W）&0.63&1.51&1.38&0.02&0.18\\\bottomrule
+ \end{tabular*}
+\end{table}
+
+ParetoES 的功耗为 $59$~W，计算能效为 $1.38$~GOPS/W，分别为 Faiss-A100 和 Faiss-CPU 的 $7.7$ 倍与 $69$ 倍。相较于 AccelES，簇探测及地址控制增加了 $4$~W 功耗，单位功耗下的算术吞吐率有所降低。对于选择性计算，每次查询需要执行的运算数也随探测范围变化，因此进一步采用单次查询能耗衡量完成相同检索任务的代价。
+
+设设备在查询期间的平均功耗为 $P_{\mathrm{avg}}$，单次查询时延为 $T_{\mathrm{query}}$，则单次查询能耗为 $E_{\mathrm{query}}=P_{\mathrm{avg}}T_{\mathrm{query}}$。如表\ref{tab:pe-energy}所示，在 Sp.CC\_zh 上，当 Recall@100 为 $0.9970$ 时，ParetoES 的单次查询能耗为 $16.76$~mJ，低于 AccelES 的 $19.80$~mJ。当 Recall@100 为 $0.8401$ 时，ParetoES 的单次查询能耗进一步降至 $8.38$~mJ。可见，缩小计算范围带来的执行时间缩短能够抵消额外控制逻辑产生的功耗开销。
+
+\begin{table}[!htb]
+ \centering
+\caption{Sp.CC\_zh 在不同召回率下的查询时延与单次查询能耗}
+ \label{tab:pe-energy}
+ \small
+ \begin{tabular}{lrrr}\toprule
+ 系统 & Recall@100 & 查询时延（ms） & 单次查询能耗（mJ）\\\midrule
+ AccelES & $\approx1.0$ & 0.360 & 19.80\\\midrule
+ ParetoES & 0.8401 & 0.142 & 8.38\\
+          & 0.8899 & 0.154 & 9.09\\
+          & 0.9021 & 0.174 & 10.27\\
+          & 0.9357 & 0.202 & 11.92\\
+          & 0.9532 & 0.228 & 13.45\\
+          & 0.9790 & 0.255 & 15.05\\
+          & 0.9970 & 0.284 & 16.76\\\bottomrule
+ \end{tabular}
+\end{table}
+
 \section{本章小结}
-本章针对全量低比特扫描仍存在的计算范围冗余，提出方向敏感聚类、候选簇探测和相应 FPGA 选择性执行机制。ACPE、分布式微型排序与\hbalance{}共同解决簇级选择引入的地址跳转、比较资源和热点负载问题。在继承第二章低位宽数据流的基础上，该方法将优化重点推进到实际访问范围，并以召回率--吞吐曲线评价收益。其质量要求仍属于检索候选层面，下一章将研究拓展到误差影响后续状态的迭代稀疏计算。
+\label{sec:pe-summary}
+
+本章针对全量低比特粗筛中的计算范围冗余，提出了结构感知选择性计算与协同加速方法，构建了稀疏相似度检索系统 ParetoES。通过方向感知聚类与簇结构细化，系统依据查询选择相关子矩阵，并结合改进的 ReSparse 减少簇内非零元素计算。针对选择性访问引起的核间负载偏斜与访存地址跳转，设计了层次化热点负载均衡方法和自适应簇探测引擎，实现了可配置的多核并行检索。在五组数据集上，Recall@100 为 $0.8$ 至 $1.0$ 时，ParetoES 的平均吞吐率分别达到 AccelES 和 FPGA32 的 $2.27$ 倍与 $7.61$ 倍。第\ref{chap:acceles}章与本章分别依据计算阶段和查询特征确定计算精度与范围。在迭代稀疏矩阵计算中，当前计算误差还会影响后续迭代的数值状态。下一章将研究如何根据迭代状态动态配置计算精度，在满足收敛要求的前提下降低求解开销。
